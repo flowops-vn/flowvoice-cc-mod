@@ -1,8 +1,15 @@
-# ⫽ FlowVoice — by FlowOps
+<p align="center">
+  <img src="assets/flowvoice-logo.png" alt="FlowVoice by FlowOps — Nói là chảy" width="420">
+</p>
 
-![FlowVoice](assets/flowvoice-pixel.png)
+<p align="center">
+  <b>Nói là chảy thành chữ.</b> Voice mode cho Claude Code<br>
+  <a href="#cài-đặt">Cài đặt</a> · <a href="#dùng">Dùng</a> · <a href="#sự-cố-thường-gặp">Sự cố</a> · <a href="https://flowops.vn">flowops.vn</a>
+</p>
 
-**Nói là chảy thành chữ.** Voice mode cho [Claude Code](https://claude.com/claude-code) của [FlowOps](https://flowops.vn): bấm phím, nói, chữ chảy vào ô prompt tại con trỏ, Claude làm việc. Dùng dịch vụ speech-to-text tương thích OpenAI (`POST {base_url}/audio/transcriptions`) — OpenAI Whisper, Groq, máy chủ STT riêng…
+---
+
+Voice mode cho [Claude Code](https://claude.com/claude-code) của [FlowOps](https://flowops.vn): bấm phím, nói, chữ chảy vào ô prompt tại con trỏ, Claude làm việc. Dùng dịch vụ speech-to-text tương thích OpenAI (`POST {base_url}/audio/transcriptions`) — OpenAI Whisper, Groq, máy chủ STT riêng…
 
 ```
  ⫽ FLOWVOICE   ● Ghi âm   ✦ haiku  ⚙  ctrl+alt+v

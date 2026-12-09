@@ -12,6 +12,8 @@ export type VoiceConfig = {
   vadModel: string
   /** '1' ⇒ SAVA báo hết lượt thì tự dừng + chèn */
   autoStop: string
+  /** Phím tắt bật/tắt ghi, dạng chuẩn (`ctrl+x v`, `ctrl+alt+v`); rỗng = tắt. */
+  hotkey: string
   /** '1' ⇒ đã cài onnxruntime-node + model */
   vadReady: string
 }

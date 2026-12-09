@@ -8,7 +8,7 @@ import type { VoiceConfig } from '../types'
 // Thanh nằm ở hàng ngay trên ô prompt (AbovePrompt): các khúc là nút bấm chuột
 // được (StatusLine dưới cùng không nhận Button).
 //   ❝ xin chào hôm nay tôi muốn kiểm tra tính năng▍
-// /flowvoice (ctrl+alt+v) bật/tắt ghi. scripts/voice.sh ghi bằng ffmpeg và in mức
+// /flowvoice (hoặc phím tắt STT_HOTKEY, mặc định ctrl+x v) bật/tắt ghi. scripts/voice.sh ghi bằng ffmpeg và in mức
 // RMS ~12 lần/giây. Chế độ stream (mặc định): vừa ghi vừa cắt đoạn ở chỗ ngừng
 // nói và nhận dạng từng đoạn (server chỉ có REST, không stream thật), chữ hiện
 // dần dưới thanh; dừng thì chỉ còn đoạn cuối phải chờ. Chế độ batch: dừng rồi
@@ -22,8 +22,9 @@ const committed = atom({ plugin: 'flowvoice', key: 'committed' } as const, '')
 const partial = atom({ plugin: 'flowvoice', key: 'partial' } as const, '')
 const mode = atom({ plugin: 'flowvoice', key: 'mode' } as const, 'stream')
 const refine = atom({ plugin: 'flowvoice', key: 'refine' } as const, true)
-const EMPTY_CFG: VoiceConfig = { baseUrl: '', model: '', language: '', mic: ':0', maxSeconds: '300', refineModel: 'haiku', keyMask: '', vad: 'sava', vadModel: 'q8', autoStop: '1', vadReady: '0' }
-const cfg = atom({ plugin: 'flowvoice', key: 'cfg' } as const, EMPTY_CFG, { shape: 'cfg-2' })
+const DEFAULT_HOTKEY = 'ctrl+x v'
+const EMPTY_CFG: VoiceConfig = { baseUrl: '', model: '', language: '', mic: ':0', maxSeconds: '300', refineModel: 'haiku', keyMask: '', vad: 'sava', vadModel: 'q8', autoStop: '1', hotkey: DEFAULT_HOTKEY, vadReady: '0' }
+const cfg = atom({ plugin: 'flowvoice', key: 'cfg' } as const, EMPTY_CFG, { shape: 'cfg-3' })
 const cfgModels = atom({ plugin: 'flowvoice', key: 'cfgModels' } as const, [], { shape: 'models-1' })
 const cfgMics = atom({ plugin: 'flowvoice', key: 'cfgMics' } as const, [], { shape: 'mics-1' })
 const cfgNote = atom({ plugin: 'flowvoice', key: 'cfgNote' } as const, '')
@@ -520,10 +521,61 @@ async function loadConfig($: EngineInterface) {
   if (!r || r.exitCode !== 0) return
   try {
     const v = JSON.parse(r.stdout) as VoiceConfig
-    await update($, cfg, () => ({ ...EMPTY_CFG, ...v }))
+    hotkey = normHotkey(v.hotkey ?? DEFAULT_HOTKEY) ?? DEFAULT_HOTKEY
+    await update($, cfg, () => ({ ...EMPTY_CFG, ...v, hotkey }))
   } catch {
     // giữ bản cũ
   }
+}
+
+// ── Phím tắt: mod tự bắt phím ở ô prompt (ui.key), không cần keybindings.json ──
+// Dạng chuẩn: một phím có ctrl/alt (`ctrl+alt+v`, `alt+v`) hoặc chord sau ctrl+x
+// (`ctrl+x v`). Biến module để hook ui.key trả lời ngay (≤50 ms).
+let hotkey = DEFAULT_HOTKEY
+
+const MOD_ALIAS: Record<string, string> = { ctrl: 'ctrl', control: 'ctrl', ctl: 'ctrl', '⌃': 'ctrl', alt: 'alt', option: 'alt', opt: 'alt', meta: 'alt', '⌥': 'alt', shift: 'shift', '⇧': 'shift' }
+const MOD_ORDER = ['ctrl', 'alt', 'shift']
+
+function normStep(step: string): { mods: string[]; key: string } | undefined {
+  const parts = step.split('+')
+  const key = parts.pop() ?? ''
+  if (!key) return undefined
+  const mods = new Set<string>()
+  for (const m of parts) {
+    const t = MOD_ALIAS[m]
+    if (!t) return undefined
+    mods.add(t)
+  }
+
+  return { mods: MOD_ORDER.filter(m => mods.has(m)), key }
+}
+
+/** Chuẩn hoá phím tắt người dùng gõ; '' = tắt; undefined = không hợp lệ. */
+function normHotkey(raw: string): string | undefined {
+  const s = raw.trim().toLowerCase().replace(/\s*\+\s*/g, '+')
+  if (!s || s === 'off' || s === 'tắt' || s === 'none') return ''
+  const steps = s.split(/\s+/).map(normStep)
+  if (steps.some(x => !x) || steps.length > 2) return undefined
+  const [a, b] = steps as { mods: string[]; key: string }[]
+  if (!a) return undefined
+  if (b) {
+    // chord: chỉ sau ctrl+x (tiền tố engine có sẵn), bước 2 là một phím trơn
+    if (a.mods.join('+') !== 'ctrl' || a.key !== 'x' || b.mods.length || !/^[a-z0-9]$/.test(b.key)) return undefined
+  } else if ((!a.mods.includes('ctrl') && !a.mods.includes('alt')) || !/^[a-z0-9]$/.test(a.key)) {
+    return undefined // cần ctrl/alt + chữ/số: phím trơn sẽ nuốt chữ đang gõ
+  }
+
+  return steps.map(x => [...(x?.mods ?? []), x?.key].join('+')).join(' ')
+}
+
+/** Phím từ ui.key → dạng chuẩn để so với hotkey. */
+function eventHotkey(e: { key: string; ctrl?: true; shift?: true; meta?: true }): string {
+  if (e.key.includes(' ')) return normHotkey(e.key) ?? ''
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key
+  const isShift = Boolean(e.shift) || (e.key.length === 1 && e.key !== key)
+  const mods = [e.ctrl && 'ctrl', e.meta && 'alt', isShift && 'shift'].filter(Boolean)
+
+  return [...mods, key].join('+')
 }
 
 async function loadModels($: EngineInterface) {
@@ -564,11 +616,21 @@ const CFG_LABEL: Record<string, string> = {
   STT_VAD: 'VAD',
   STT_VAD_MODEL: 'bản model VAD',
   STT_AUTO_STOP: 'tự dừng',
+  STT_HOTKEY: 'phím tắt',
 }
 
 async function saveConfig($: EngineInterface, key: string, value: string) {
-  const v = value.trim()
+  let v = value.trim()
   if (key === 'STT_API_KEY' && !v) return
+  if (key === 'STT_HOTKEY') {
+    const k = normHotkey(v)
+    if (k === undefined) {
+      await update($, cfgNote, () => `✗ Phím tắt "${v}" không hợp lệ — vd ctrl+x v, ctrl+alt+v, alt+v, off (cần ctrl/alt; chord chỉ sau ctrl+x)`)
+
+      return
+    }
+    v = k || 'off'
+  }
   if (key === 'STT_BASE_URL' && !/^https?:\/\/\S+$/.test(v)) {
     await update($, cfgNote, () => '✗ API URL phải bắt đầu bằng http:// hoặc https://')
 
@@ -609,6 +671,17 @@ let paneRows: Row[] = []
 let paneSel = 0
 let paneEdit = ''
 
+const HOTKEY_PRESETS = [
+  { value: 'ctrl+x v', label: 'ctrl+x v — chạy mọi terminal' },
+  { value: 'ctrl+alt+v', label: 'ctrl+alt+v — cần Option as Meta' },
+  { value: 'alt+v', label: 'alt+v — cần Option as Meta' },
+  { value: '', label: 'Tắt — chỉ /flowvoice' },
+]
+
+function hotkeyOpts(cur: string) {
+  return HOTKEY_PRESETS.some(o => o.value === cur) ? HOTKEY_PRESETS : [{ value: cur, label: cur }, ...HOTKEY_PRESETS]
+}
+
 function buildRows(
   c: VoiceConfig,
   models: string[],
@@ -639,6 +712,7 @@ function buildRows(
     { id: 'vad', section: REC, label: 'Nhận biết tiếng nói', kind: 'choice', ...choice([{ value: 'sava', label: c.vadReady === '1' ? 'SAVA — bỏ tiếng ồn, biết khi nói xong' : 'SAVA — chưa cài (Enter để cài)' }, { value: 'off', label: 'Tắt — cắt theo âm lượng' }], c.vad === 'off' ? 'off' : 'sava'), target: 'STT_VAD' },
     { id: 'vadModel', section: REC, label: 'Bản model VAD', kind: 'choice', ...choice([{ value: 'q8', label: 'q8 — cân bằng' }, { value: 'q4', label: 'q4 — nhẹ nhất' }, { value: 'fp32', label: 'fp32 — gốc, nặng' }], c.vadModel || 'q8'), target: 'STT_VAD_MODEL' },
     { id: 'autoStop', section: REC, label: 'Tự dừng khi nói xong', kind: 'choice', ...choice([{ value: '1', label: 'Bật — SAVA báo hết lượt thì chèn luôn' }, { value: '0', label: 'Tắt — bấm ■ Dừng' }], c.autoStop === '0' ? '0' : '1'), target: 'STT_AUTO_STOP' },
+    { id: 'hotkey', section: REC, label: 'Phím tắt', kind: 'choice', ...choice(hotkeyOpts(c.hotkey), c.hotkey), editValue: c.hotkey || 'off', placeholder: 'vd ctrl+x v · ctrl+alt+v · alt+v · off', target: 'STT_HOTKEY' },
     { id: 'mode', section: REC, label: 'Chế độ', kind: 'choice', ...choice([{ value: 'stream', label: 'Stream — chữ hiện dần khi nói' }, { value: 'batch', label: 'Batch — nói xong mới nhận dạng' }], isStream ? 'stream' : 'batch'), target: 'mode' },
   ]
 }
@@ -744,7 +818,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: COMMAND,
-      description: 'FlowVoice by FlowOps — nói là chảy thành chữ: bật/tắt ghi âm (ctrl+alt+v); config · mode · refine · cancel',
+      description: 'FlowVoice by FlowOps — nói là chảy thành chữ: bật/tắt ghi âm (phím tắt đổi trong config); config · mode · refine · cancel',
     })
     await $.command.register({ name: ALIAS, description: 'FlowVoice (tên ngắn của /flowvoice)' })
     const saved = await $.store.get('mode')
@@ -954,6 +1028,13 @@ export const register: Register = on => {
     return {}
   })
 
+  // Phím tắt ở ô prompt. Matcher chỉ bắt phím có ctrl/alt hoặc chord ctrl+x ⇒ gõ chữ
+  // thường không phải chờ hook. Phím engine đã gán (ctrl+o…) không tới đây.
+  const isHotkey = (e: { key: string; ctrl?: true; shift?: true; meta?: true }) => Boolean(hotkey) && eventHotkey(e) === hotkey
+  on('ui.key', { component: 'Prompt', ctrl: true, key: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'] }, ($, e, next) => (isHotkey(e) ? (void toggle($).catch(() => undefined), {}) : next(e)))
+  on('ui.key', { component: 'Prompt', meta: true, key: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'] }, ($, e, next) => (isHotkey(e) ? (void toggle($).catch(() => undefined), {}) : next(e)))
+  on('ui.key', { component: 'Prompt', key: ['ctrl+x a', 'ctrl+x b', 'ctrl+x c', 'ctrl+x d', 'ctrl+x e', 'ctrl+x f', 'ctrl+x g', 'ctrl+x h', 'ctrl+x i', 'ctrl+x j', 'ctrl+x k', 'ctrl+x l', 'ctrl+x m', 'ctrl+x n', 'ctrl+x o', 'ctrl+x p', 'ctrl+x q', 'ctrl+x r', 'ctrl+x s', 'ctrl+x t', 'ctrl+x u', 'ctrl+x v', 'ctrl+x w', 'ctrl+x x', 'ctrl+x y', 'ctrl+x z', 'ctrl+x 0', 'ctrl+x 1', 'ctrl+x 2', 'ctrl+x 3', 'ctrl+x 4', 'ctrl+x 5', 'ctrl+x 6', 'ctrl+x 7', 'ctrl+x 8', 'ctrl+x 9'] }, ($, e, next) => (isHotkey(e) ? (void toggle($).catch(() => undefined), {}) : next(e)))
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
     const now = await read($, phase)
@@ -1028,7 +1109,7 @@ export const register: Register = on => {
           ? seg('refine', ` ✦ ${(await read($, cfg)).refineModel || 'haiku'} `, C.dark, C.ai, C.dark, false, () => switchRefine($))
           : seg('refine', ' ✦ tắt ', C.dark, C.quiet, C.dark, false, () => switchRefine($))),
         ...seg('cfg', ' ⚙ ', C.dark, C.light, C.dark, false, () => openConfig($)),
-        ...seg('hint', ' ctrl+alt+v ', C.dark, C.quiet),
+        ...((await read($, cfg)).hotkey ? seg('hint', ` ${(await read($, cfg)).hotkey} `, C.dark, C.quiet) : []),
       ]
     } else if (now === 'done' || now === 'error') {
       const ok = now === 'done'

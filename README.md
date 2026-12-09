@@ -12,7 +12,7 @@
 Voice mode cho [Claude Code](https://claude.com/claude-code) của [FlowOps](https://flowops.vn): bấm phím, nói, chữ chảy vào ô prompt tại con trỏ, Claude làm việc. Dùng dịch vụ speech-to-text tương thích OpenAI (`POST {base_url}/audio/transcriptions`) — OpenAI Whisper, Groq, máy chủ STT riêng…
 
 ```
- ⫽ FLOWVOICE   ● Ghi âm   ✦ haiku  ⚙  ctrl+alt+v
+ ⫽ FLOWVOICE   ● Ghi âm   ✦ haiku  ⚙  ctrl+x v
  ● REC  ▁▂▅▇▆▃▁▂▄▆█▇▅  00:07 · đang nói   ■ Dừng   ✕ Huỷ
  ❝ sửa file register.tsx cho tôi▍
 ```
@@ -78,25 +78,26 @@ STT_MAX_SECONDS=300
 STT_VAD=sava          # sava | off
 STT_VAD_MODEL=q8      # q8 | q4 | fp32
 STT_AUTO_STOP=1       # 1 | 0
+STT_HOTKEY='ctrl+x v' # phím tắt; off = tắt
 EOF
 chmod 600 ~/.config/flowvoice/config
 ```
 
 Xem danh sách mic: `ffmpeg -f avfoundation -list_devices true -i ""` — `STT_MIC=:<số>` là thiết bị âm thanh thứ `<số>`.
 
-### 5. Gắn phím tắt `ctrl+alt+v`
+### 5. Phím tắt
 
-Plugin không tự gán phím. Thêm vào `~/.claude/keybindings.json` (hoặc chạy `/keybindings`):
+Mặc định **`ctrl+x v`** (bấm `ctrl+x`, thả, rồi `v`) — plugin tự bắt phím ở ô prompt, không cần sửa `keybindings.json`, chạy trên mọi terminal.
 
-```json
-{
-  "bindings": {
-    "ctrl+alt+v": "command:flowvoice"
-  }
-}
-```
+Đổi phím: `/flowvoice config` → dòng **Phím tắt** — `←→` chọn nhanh, `Enter` gõ tay. Hoặc `STT_HOTKEY` trong file config.
 
-File đã có nội dung thì chỉ thêm dòng `"ctrl+alt+v": "command:flowvoice"` vào khối đang có. Không gán phím thì gõ `/flowvoice` (hoặc bấm `● Ghi âm` trên thanh) cũng được.
+| Giá trị | Ghi chú |
+| --- | --- |
+| `ctrl+x v` | mặc định, chord sau `ctrl+x`; chữ cái/số bất kỳ: `ctrl+x r`… |
+| `ctrl+alt+v`, `alt+v`, `ctrl+alt+r`… | cần ctrl/alt + một chữ/số; macOS phải bật **Option as Meta** (Terminal: Settings → Profiles → Keyboard; iTerm2: Profiles → Keys → Left Option = Esc+) |
+| `off` | tắt phím tắt, chỉ dùng `/flowvoice` hoặc nút `● Ghi âm` |
+
+Phím Claude Code đã gán sẵn (`ctrl+o`, `ctrl+r`, `ctrl+v`…) thì engine giữ, không tới plugin — chọn phím khác.
 
 ### 6. (Tuỳ chọn) Nhận biết tiếng nói — Inworld SAVA
 
@@ -122,7 +123,7 @@ Gỡ hẳn cấu hình: `rm -rf ~/.config/flowvoice`.
 
 ## Dùng
 
-- `/flowvoice` (hoặc `ctrl+alt+v`, tên cũ `/stt`): bắt đầu ghi; gọi lại để dừng, gửi STT và chèn chữ vào ô prompt tại con trỏ. `/flowvoice cancel` huỷ.
+- `/flowvoice` (hoặc phím tắt, mặc định `ctrl+x v`; tên cũ `/stt`): bắt đầu ghi; gọi lại để dừng, gửi STT và chèn chữ vào ô prompt tại con trỏ. `/flowvoice cancel` huỷ.
 - Thanh powerline bấm chuột được: `● Ghi âm` · `■ Dừng` (dừng & chèn) · `✕ Huỷ` · `✦ haiku` (bật/tắt sửa lỗi) · `⚙` (cấu hình). Trạng thái: `⫽ FLOWVOICE` (chờ) → `● REC` + sóng âm + đồng hồ → `⠋ STT` → `✦ HAIKU` → `✓ ĐÃ CHÈN` / `✗ LỖI`.
 - **Chế độ stream** (mặc định): cắt đoạn ở chỗ ngừng nói (~0,6 giây) và nhận dạng từng đoạn; chữ hiện dần dưới thanh. Dừng thì chỉ chờ đoạn cuối. `/flowvoice mode` đổi sang **batch** (nói xong mới nhận dạng cả bài).
 - **Sửa lỗi bằng Claude** (mặc định bật): sau STT, gọi `haiku` qua chính tài khoản của session để sửa từ nghe nhầm theo ngữ cảnh — tin nhắn gần đây, file/lệnh vừa dùng, tên dự án/branch/package, đầu `CLAUDE.md`, và glossary (`~/.config/flowvoice/glossary.txt` toàn cục, `.claude/voice-glossary.txt` của dự án — mỗi dòng một từ/cụm). Model lỗi hoặc lạc đề thì chèn nguyên văn STT. `/flowvoice refine` bật/tắt.
@@ -137,7 +138,7 @@ Gỡ hẳn cấu hình: `rm -rf ~/.config/flowvoice`.
 | `✗ LỖI` 401/403 | sai API key / URL — `/flowvoice config` → Kiểm tra kết nối |
 | Thanh hiện ô vuông thay mũi tên | terminal chưa dùng Nerd Font |
 | Không thấy thanh | Claude Code cũ hơn 2.1.275, hoặc chưa khởi động lại sau khi cài |
-| `ctrl+alt+v` không ăn | chưa thêm keybinding (bước 5); một số terminal cần bật "Option as Meta" |
+| Phím tắt không ăn | phím có `alt` cần bật "Option as Meta"; phím trùng phím Claude Code đã gán ⇒ đổi trong `/flowvoice config` (bước 5) |
 
 ## Phát triển
 

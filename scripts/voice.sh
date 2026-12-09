@@ -10,11 +10,13 @@
 #   STT_VAD=sava             # sava | off — Inworld SAVA (ONNX) nhận biết tiếng nói + hết lượt nói
 #   STT_VAD_MODEL=q8         # q8 | q4 | fp32
 #   STT_AUTO_STOP=1          # 1 ⇒ nói xong (SAVA báo hết lượt) thì tự dừng + chèn
+#   STT_HOTKEY='ctrl+x v'    # phím tắt bật/tắt ghi (mod tự bắt): ctrl+x v | ctrl+alt+v | alt+v | off
 set -u
 CONF="${HOME}/.config/flowvoice/config"
 [ -f "$CONF" ] && . "$CONF"
 : "${STT_BASE_URL:=https://api.openai.com/v1}" "${STT_MODEL:=whisper-1}" "${STT_LANGUAGE:=}"
 : "${STT_MIC:=:0}" "${STT_MAX_SECONDS:=300}" "${STT_VAD:=sava}" "${STT_VAD_MODEL:=q8}" "${STT_AUTO_STOP:=1}"
+: "${STT_HOTKEY=ctrl+x v}"   # rỗng / off = tắt phím tắt
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VAD_HOME="${HOME}/.config/flowvoice/vad"
 NODE="$(command -v node || echo /opt/homebrew/bin/node)"
@@ -99,7 +101,7 @@ case "${1:-}" in
     # JSON cấu hình cho pane; khoá chỉ trả dạng che.
     STT_API_KEY="${STT_API_KEY:-}" STT_BASE_URL="$STT_BASE_URL" STT_MODEL="$STT_MODEL" STT_LANGUAGE="$STT_LANGUAGE" \
     STT_MIC="$STT_MIC" STT_MAX_SECONDS="$STT_MAX_SECONDS" STT_REFINE_MODEL="${STT_REFINE_MODEL:-haiku}" \
-    STT_VAD="$STT_VAD" STT_VAD_MODEL="$STT_VAD_MODEL" STT_AUTO_STOP="$STT_AUTO_STOP" VAD_READY="$(vad_ready && echo 1 || echo 0)" \
+    STT_VAD="$STT_VAD" STT_VAD_MODEL="$STT_VAD_MODEL" STT_AUTO_STOP="$STT_AUTO_STOP" STT_HOTKEY="$STT_HOTKEY" VAD_READY="$(vad_ready && echo 1 || echo 0)" \
     /usr/bin/python3 -I -c '
 import os, json
 k = os.environ["STT_API_KEY"]
@@ -108,10 +110,10 @@ print(json.dumps({"baseUrl": os.environ["STT_BASE_URL"], "model": os.environ["ST
   "language": os.environ["STT_LANGUAGE"], "mic": os.environ["STT_MIC"],
   "maxSeconds": os.environ["STT_MAX_SECONDS"], "refineModel": os.environ["STT_REFINE_MODEL"],
   "keyMask": mask, "vad": os.environ["STT_VAD"], "vadModel": os.environ["STT_VAD_MODEL"],
-  "autoStop": os.environ["STT_AUTO_STOP"], "vadReady": os.environ["VAD_READY"]}, ensure_ascii=False))' ;;
+  "autoStop": os.environ["STT_AUTO_STOP"], "hotkey": os.environ["STT_HOTKEY"], "vadReady": os.environ["VAD_READY"]}, ensure_ascii=False))' ;;
   setconf)
     # setconf KEY VALUE — chỉ các khoá cho phép; ghi KEY='value' (quote an toàn), chmod 600.
-    case "${2:-}" in STT_BASE_URL|STT_API_KEY|STT_MODEL|STT_LANGUAGE|STT_MIC|STT_MAX_SECONDS|STT_REFINE_MODEL|STT_VAD|STT_VAD_MODEL|STT_AUTO_STOP) ;; *) echo "Khoá không hợp lệ: ${2:-}" >&2; exit 2 ;; esac
+    case "${2:-}" in STT_BASE_URL|STT_API_KEY|STT_MODEL|STT_LANGUAGE|STT_MIC|STT_MAX_SECONDS|STT_REFINE_MODEL|STT_VAD|STT_VAD_MODEL|STT_AUTO_STOP|STT_HOTKEY) ;; *) echo "Khoá không hợp lệ: ${2:-}" >&2; exit 2 ;; esac
     mkdir -p "$(dirname "$CONF")"; touch "$CONF"; chmod 600 "$CONF"
     v="${3:-}"; [ "$v" = "-" ] && v=$(cat)   # "-" ⇒ đọc giá trị từ stdin (khoá API không lộ trên argv)
     CONF="$CONF" K="$2" V="$v" /usr/bin/python3 -I -c '

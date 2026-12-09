@@ -1,0 +1,13 @@
+{
+  "name": "flowops-local",
+  "owner": {
+    "name": "FlowOps",
+    "url": "https://flowops.vn"
+  },
+  "plugins": [
+    {
+      "name": "flowvoice",
+      "source": "./"
+    }
+  ]
+}

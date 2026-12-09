@@ -1,0 +1,18 @@
+{
+  "name": "flowvoice",
+  "version": "1.2.2",
+  "description": "FlowVoice by FlowOps — nói là chảy thành chữ. Voice mode cho Claude Code: thanh powerline + sóng âm, nhận biết tiếng nói Inworld SAVA (ONNX, chạy tại máy), STT tương thích OpenAI, Claude sửa lỗi theo ngữ cảnh dự án.",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "FlowOps",
+    "url": "https://flowops.vn"
+  },
+  "homepage": "https://flowops.vn",
+  "keywords": [
+    "voice",
+    "speech-to-text",
+    "dictation",
+    "vad",
+    "flowops"
+  ]
+}

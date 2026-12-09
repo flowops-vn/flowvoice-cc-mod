@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/flowvoice-logo.png" alt="FlowVoice by FlowOps — Nói là chảy" width="420">
+  <img src="assets/flowvoice-banner.png" alt="FlowVoice by FlowOps — Nói là chảy" width="420">
 </p>
 
 <p align="center">

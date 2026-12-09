@@ -23,7 +23,7 @@ const partial = atom({ plugin: 'flowvoice', key: 'partial' } as const, '')
 const mode = atom({ plugin: 'flowvoice', key: 'mode' } as const, 'stream')
 const refine = atom({ plugin: 'flowvoice', key: 'refine' } as const, true)
 const DEFAULT_HOTKEY = 'ctrl+x v'
-const EMPTY_CFG: VoiceConfig = { baseUrl: '', model: '', language: '', mic: ':0', maxSeconds: '300', refineModel: 'haiku', keyMask: '', vad: 'sava', vadModel: 'q8', autoStop: '1', hotkey: DEFAULT_HOTKEY, vadReady: '0' }
+const EMPTY_CFG: VoiceConfig = { baseUrl: '', model: '', language: '', mic: ':0', maxSeconds: '300', refineModel: 'haiku', keyMask: '', vad: 'sava', vadModel: 'q8', autoStop: '2', hotkey: DEFAULT_HOTKEY, vadReady: '0' }
 const cfg = atom({ plugin: 'flowvoice', key: 'cfg' } as const, EMPTY_CFG, { shape: 'cfg-3' })
 const cfgModels = atom({ plugin: 'flowvoice', key: 'cfgModels' } as const, [], { shape: 'models-1' })
 const cfgMics = atom({ plugin: 'flowvoice', key: 'cfgMics' } as const, [], { shape: 'mics-1' })
@@ -117,6 +117,11 @@ type Live = {
 // Lần ghi hiện tại có SAVA (sidecar in READY) và đã nghe thấy tiếng nói chưa.
 let vadGen = -1
 let heardGen = -1
+// Tự dừng: SAVA đóng lượt chỉ "đặt cò"; dừng thật khi im lặng đủ lâu kể từ tiếng nói cuối
+// (hết lượt: STT_AUTO_STOP giây; ngắt giữa câu — reason=silence: gấp đôi). Có tiếng lại ⇒ huỷ cò.
+let armed: 'turn' | 'silence' | null = null
+let lastVoiceTick = 0
+const VOICE_P = 0.5
 const MAX_SEG_SEC = 15 // đoạn VAD dài quá ⇒ chốt bớt để nhận dạng tạm không phình
 let live: Live | undefined
 let gen = 0
@@ -228,6 +233,7 @@ async function onVad($: EngineInterface, ev: string[], n: number) {
   const l = live && live.gen === gen ? live : undefined
   if (ev[0] === 'O') {
     heardGen = gen
+    armed = null
     if (!l) return
     l.segStart = Number(ev[1]) || 0
     l.segSpeech = true
@@ -244,9 +250,7 @@ async function onVad($: EngineInterface, ev: string[], n: number) {
       l.segSpeech = false
       await update($, partial, () => '')
     }
-    if (ev[3] === 'turn' && kept && (await read($, cfg)).autoStop === '1' && (await read($, phase)) === 'recording') {
-      void transcribe($)
-    }
+    if ((ev[3] === 'turn' || ev[3] === 'silence') && kept) armed = ev[3]
     return
   }
   // F: chỉ lo nhận dạng tạm + chốt đoạn quá dài.
@@ -260,9 +264,23 @@ async function onVad($: EngineInterface, ev: string[], n: number) {
   } else if (!l.partialBusy && n - l.lastPartialTick >= PARTIAL_EVERY) requestPartial($, l, n)
 }
 
+// Giây im lặng cần trước khi tự dừng; 0 = tắt. Giá trị cũ '1' (bật) giữ nghĩa 1 giây.
+function autoStopSec(v: string) {
+  const x = Number(v)
+  return Number.isFinite(x) && x > 0 ? x : 0
+}
+
+async function shouldAutoStop($: EngineInterface, n: number) {
+  const sec = autoStopSec((await read($, cfg)).autoStop)
+  if (!sec) return false
+  return secs(n - lastVoiceTick) >= (armed === 'turn' ? sec : sec * 2)
+}
+
 async function record($: EngineInterface) {
   settle?.cancel()
   gen += 1
+  armed = null
+  lastVoiceTick = 0
   const isStream = (await read($, mode)) === 'stream'
   live = isStream
     ? {
@@ -311,7 +329,15 @@ async function record($: EngineInterface) {
           fresh.push(toLevel(Number(ev[1])))
           n += 1
           await update($, speech, () => Number(ev[2]) || 0)
+          if (Number(ev[2]) >= VOICE_P) {
+            lastVoiceTick = n
+            armed = null
+          }
           if ((await read($, phase)) === 'recording') await onVad($, ev, n)
+          if (armed && (await read($, phase)) === 'recording' && (await shouldAutoStop($, n))) {
+            armed = null
+            void transcribe($)
+          }
         } else if ((ev[0] === 'O' || ev[0] === 'T') && (await read($, phase)) === 'recording') await onVad($, ev, n)
       }
       if (fresh.length) {
@@ -578,6 +604,61 @@ function eventHotkey(e: { key: string; ctrl?: true; shift?: true; meta?: true })
   return [...mods, key].join('+')
 }
 
+// ── Ghi phím tắt: ⏎ ở dòng Phím tắt ⇒ bấm tổ hợp muốn dùng, mod tự đọc ──
+// ctrl+c/d (ngắt/thoát), ctrl+h/i/j/m (= backspace/tab/enter ở terminal) không dùng được.
+const RESERVED = new Set(['ctrl+c', 'ctrl+d', 'ctrl+h', 'ctrl+i', 'ctrl+j', 'ctrl+m'])
+
+export type Capture = { hotkey: string } | { wait: true } | { error: string }
+
+/** Một phím bấm khi đang ghi phím tắt → phím tắt chuẩn, chờ phím 2 (sau ctrl+x), hoặc lỗi. */
+export function captureHotkey(e: { key: string; ctrl?: true; shift?: true; meta?: true }, afterCtrlX: boolean): Capture {
+  if (e.key.includes(' ')) {
+    const k = normHotkey(e.key)
+    return k ? { hotkey: k } : { error: `${e.key} không dùng được — chord chỉ dạng ctrl+x + chữ/số` }
+  }
+  const one = e.key.length === 1 ? e.key.toLowerCase() : e.key
+  if (afterCtrlX) {
+    if (!e.ctrl && !e.meta && /^[a-z0-9]$/.test(one)) return { hotkey: `ctrl+x ${one}` }
+    return { error: 'Sau ctrl+x cần một chữ/số trơn, vd ctrl+x v' }
+  }
+  if (e.ctrl && one === 'x' && !e.meta) return { wait: true }
+  if (!e.ctrl && !e.meta && e.key.length === 1 && !/^[\x20-\x7e]$/.test(e.key)) {
+    return { error: `Terminal gửi "${e.key}" thay vì Option+phím — bật "Option as Meta" trong terminal, hoặc dùng ctrl+x v` }
+  }
+  const k = eventHotkey(e)
+  if (RESERVED.has(k)) return { error: `${k} bị terminal/Claude Code dùng rồi — chọn phím khác` }
+  const norm = normHotkey(k)
+  if (!norm) return { error: `${k} không dùng được — cần ctrl hoặc alt (Option) + chữ/số, hoặc ctrl+x rồi một phím` }
+
+  return { hotkey: norm }
+}
+
+/** '' = không ghi; 'on' = chờ tổ hợp; 'ctrlx' = đã bấm ctrl+x, chờ phím 2. */
+let capturing: '' | 'on' | 'ctrlx' = ''
+
+async function setCapture($: EngineInterface, v: '' | 'on' | 'ctrlx') {
+  capturing = v
+  await update($, cfgEdit, () => (v ? `hotkey:${v}` : ''))
+}
+
+function onCaptureKey($: EngineInterface, e: { key: string; ctrl?: true; shift?: true; meta?: true }) {
+  if (e.key === 'escape') {
+    void setCapture($, '')
+    void update($, cfgNote, () => 'Đã huỷ đổi phím tắt')
+
+    return {}
+  }
+  const r = captureHotkey(e, capturing === 'ctrlx')
+  if ('wait' in r) void setCapture($, 'ctrlx')
+  else {
+    void setCapture($, '')
+    if ('error' in r) void update($, cfgNote, () => `✗ ${r.error}`)
+    else void saveConfig($, 'STT_HOTKEY', r.hotkey)
+  }
+
+  return {}
+}
+
 async function loadModels($: EngineInterface) {
   const r = await run($, ['models'], 15_000).catch((cause: unknown) => ({ exitCode: 1, stdout: '', stderr: String(cause) }))
   if (r.exitCode !== 0) {
@@ -630,6 +711,16 @@ async function saveConfig($: EngineInterface, key: string, value: string) {
       return
     }
     v = k || 'off'
+  }
+  if (key === 'STT_AUTO_STOP') {
+    if (/^(off|tắt)$/i.test(v)) v = '0'
+    const x = Number(v.replace(',', '.').replace(/\s*s$/i, ''))
+    if (!v || !Number.isFinite(x) || x < 0 || x > 30) {
+      await update($, cfgNote, () => `✗ Tự dừng "${v}" không hợp lệ — số giây im lặng 0–30, vd 2 hoặc 2.5; 0 = tắt`)
+
+      return
+    }
+    v = String(x)
   }
   if (key === 'STT_BASE_URL' && !/^https?:\/\/\S+$/.test(v)) {
     await update($, cfgNote, () => '✗ API URL phải bắt đầu bằng http:// hoặc https://')
@@ -711,10 +802,21 @@ function buildRows(
     { id: 'refineModel', section: AI, label: 'Model Claude', kind: 'choice', ...choice([{ value: 'haiku', label: 'Haiku — nhanh, rẻ' }, { value: 'sonnet', label: 'Sonnet — chính xác hơn' }, { value: 'opus', label: 'Opus — mạnh nhất' }], c.refineModel || 'haiku'), target: 'STT_REFINE_MODEL' },
     { id: 'vad', section: REC, label: 'Nhận biết tiếng nói', kind: 'choice', ...choice([{ value: 'sava', label: c.vadReady === '1' ? 'SAVA — bỏ tiếng ồn, biết khi nói xong' : 'SAVA — chưa cài (Enter để cài)' }, { value: 'off', label: 'Tắt — cắt theo âm lượng' }], c.vad === 'off' ? 'off' : 'sava'), target: 'STT_VAD' },
     { id: 'vadModel', section: REC, label: 'Bản model VAD', kind: 'choice', ...choice([{ value: 'q8', label: 'q8 — cân bằng' }, { value: 'q4', label: 'q4 — nhẹ nhất' }, { value: 'fp32', label: 'fp32 — gốc, nặng' }], c.vadModel || 'q8'), target: 'STT_VAD_MODEL' },
-    { id: 'autoStop', section: REC, label: 'Tự dừng khi nói xong', kind: 'choice', ...choice([{ value: '1', label: 'Bật — SAVA báo hết lượt thì chèn luôn' }, { value: '0', label: 'Tắt — bấm ■ Dừng' }], c.autoStop === '0' ? '0' : '1'), target: 'STT_AUTO_STOP' },
-    { id: 'hotkey', section: REC, label: 'Phím tắt', kind: 'choice', ...choice(hotkeyOpts(c.hotkey), c.hotkey), editValue: c.hotkey || 'off', placeholder: 'vd ctrl+x v · ctrl+alt+v · alt+v · off', target: 'STT_HOTKEY' },
+    { id: 'autoStop', section: REC, label: 'Tự dừng khi nói xong', kind: 'choice', ...choice(autoStopOpts(c.autoStop), String(autoStopSec(c.autoStop))), editValue: c.autoStop, placeholder: 'số giây im lặng, vd 2.5 · 0 = tắt', target: 'STT_AUTO_STOP' },
+    { id: 'hotkey', section: REC, label: 'Phím tắt', kind: 'choice', ...choice(hotkeyOpts(c.hotkey), c.hotkey), target: 'STT_HOTKEY' },
     { id: 'mode', section: REC, label: 'Chế độ', kind: 'choice', ...choice([{ value: 'stream', label: 'Stream — chữ hiện dần khi nói' }, { value: 'batch', label: 'Batch — nói xong mới nhận dạng' }], isStream ? 'stream' : 'batch'), target: 'mode' },
   ]
+}
+
+function autoStopOpts(cur: string) {
+  const opts = [
+    { value: '1', label: 'Nhanh — im 1 s là chèn' },
+    { value: '2', label: 'Vừa — im 2 s là chèn' },
+    { value: '3', label: 'Chậm — im 3 s là chèn' },
+    { value: '0', label: 'Tắt — bấm ■ Dừng' },
+  ]
+  const v = String(autoStopSec(cur))
+  return opts.some(o => o.value === v) ? opts : [...opts, { value: v, label: `Im ${v} s là chèn` }]
 }
 
 async function applyRow($: EngineInterface, r: Row, v: string) {
@@ -745,6 +847,10 @@ async function cycle($: EngineInterface, r: Row, dir: number) {
 
 async function activate($: EngineInterface, r: Row) {
   if (r.id === 'vad' && r.current === 'sava' && (await read($, cfg)).vadReady !== '1') return setupVad($)
+  if (r.id === 'hotkey') {
+    await update($, cfgNote, () => '⌨ Bấm tổ hợp phím muốn dùng (vd ctrl+alt+v, hoặc ctrl+x rồi v) · Esc huỷ')
+    return setCapture($, 'on')
+  }
   if (r.kind === 'action') return applyRow($, r, '')
   if (r.kind === 'choice' && r.editValue === undefined) return cycle($, r, 1)
   paneEdit = r.id
@@ -754,6 +860,7 @@ async function activate($: EngineInterface, r: Row) {
 
 async function openConfig($: EngineInterface) {
   paneEdit = ''
+  capturing = ''
   await update($, cfgNote, () => '… Đang kiểm tra kết nối STT')
   await loadConfig($)
   await $.ui.open({ id: PANE, title: 'FlowVoice · Cấu hình', focus: true, closeOnEscape: true })
@@ -898,6 +1005,21 @@ export const register: Register = on => {
       const isSel = i === paneSel
       const isEdit = isSel && paneEdit === r.id
       const label = r.label.padEnd(15)
+      if (isSel && r.id === 'hotkey' && capturing) {
+        out.push(
+          <Box key={`row-${r.id}`}>
+            <Text color={C.ai} bold>
+              {' ⌨ ' + label}
+            </Text>
+            <Text color={C.rec} bold>
+              {capturing === 'ctrlx' ? 'ctrl+x … bấm phím tiếp theo' : 'đang chờ bấm phím…'}
+            </Text>
+            <Text color={C.stt}>{'  Esc huỷ'}</Text>
+          </Box>,
+        )
+
+        return
+      }
       if (isEdit) {
         out.push(
           <Box key={`row-${r.id}`}>
@@ -924,7 +1046,9 @@ export const register: Register = on => {
       const val =
         r.kind === 'choice' ? `‹ ${r.display} ›` : r.kind === 'action' ? '' : r.display || (r.placeholder ? `(${r.placeholder})` : '')
       const hint = isSel
-        ? r.kind === 'choice'
+        ? r.id === 'hotkey'
+          ? '←→ đổi · ⏎ bấm phím mới'
+          : r.kind === 'choice'
           ? r.editValue !== undefined
             ? '←→ đổi · ⏎ gõ tên'
             : '←→ đổi'
@@ -957,7 +1081,9 @@ export const register: Register = on => {
       )
     })
 
-    const keys: [string, string][] = paneEdit
+    const keys: [string, string][] = capturing
+      ? [['Esc', 'huỷ ghi phím']]
+      : paneEdit
       ? [
           ['⏎', 'lưu'],
           ['Esc', 'huỷ'],
@@ -995,6 +1121,7 @@ export const register: Register = on => {
   // Phím trong pane cấu hình. Trả lời nhanh (≤50 ms): chỉ đọc biến module, việc
   // lưu/tải chạy nền.
   on('ui.key', { component: 'Pane', requestId: PANE }, ($, e, next) => {
+    if (capturing) return onCaptureKey($, e)
     if (paneEdit) {
       if (e.key === 'escape') {
         paneEdit = ''

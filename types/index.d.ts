@@ -10,7 +10,7 @@ export type VoiceConfig = {
   vad: string
   /** q8 | q4 | fp32 */
   vadModel: string
-  /** '1' ⇒ SAVA báo hết lượt thì tự dừng + chèn */
+  /** Giây im lặng (sau tiếng nói cuối) thì tự dừng + chèn; '0' = tắt */
   autoStop: string
   /** Phím tắt bật/tắt ghi, dạng chuẩn (`ctrl+x v`, `ctrl+alt+v`); rỗng = tắt. */
   hotkey: string

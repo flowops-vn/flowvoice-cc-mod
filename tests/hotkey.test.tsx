@@ -1,5 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import { captureHotkey } from '../hooks/register'
+
 // Phím tắt do mod tự bắt ở ô prompt (ui.key), đổi được qua STT_HOTKEY.
 function stub(on: any, hotkey: string) {
   const runs: string[] = []
@@ -23,8 +25,18 @@ function stub(on: any, hotkey: string) {
   return runs
 }
 
-// Bộ test chưa giả lập được phím ở ô prompt (ui.key component Prompt) ⇒ chỉ test phần cấu hình.
-test('pane: phím tắt chuẩn hoá cách gõ, sai thì báo lỗi không lưu, off thì tắt', async ($, on) => {
+test('ghi phím tắt: bấm tổ hợp → dạng chuẩn; phím hỏng/Option chưa Meta ⇒ báo lỗi', () => {
+  expect(captureHotkey({ key: 'v', ctrl: true, meta: true }, false)).toEqual({ hotkey: 'ctrl+alt+v' })
+  expect(captureHotkey({ key: 'V', meta: true }, false)).toEqual({ hotkey: 'alt+shift+v' })
+  expect(captureHotkey({ key: 'ctrl+x v' }, false)).toEqual({ hotkey: 'ctrl+x v' })
+  expect(captureHotkey({ key: 'x', ctrl: true }, false)).toEqual({ wait: true })
+  expect(captureHotkey({ key: 'v' }, true)).toEqual({ hotkey: 'ctrl+x v' })
+  expect('error' in captureHotkey({ key: 'c', ctrl: true }, false)).toBe(true)
+  expect('error' in captureHotkey({ key: 'v' }, false)).toBe(true)
+  expect(captureHotkey({ key: '√' }, false)).toMatchObject({ error: expect.stringContaining('Option as Meta') })
+})
+
+test('pane: ⏎ ở dòng Phím tắt ⇒ chờ bấm phím; ←→ vẫn đổi preset', async ($, on) => {
   const clock = mock.clock(on)
   const runs = stub(on, 'ctrl+x v')
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -36,21 +48,7 @@ test('pane: phím tắt chuẩn hoá cách gõ, sai thì báo lỗi không lưu,
   } as any)
   await ui.press({ key: 'row-hotkey' } as any)
   await clock.settle()
-  await ui.input({ key: 'edit', text: 'v', kind: 'submit' })
-  await clock.settle()
-  expect(await ui.find({ type: 'Text', text: /Phím tắt "v" không hợp lệ/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /đang chờ bấm phím/ })).toBeDefined()
   expect(runs.some(r => r.startsWith('setconf STT_HOTKEY'))).toBe(false)
-
-  await ui.press({ key: 'row-hotkey' } as any)
-  await clock.settle()
-  await ui.input({ key: 'edit', text: 'Option + Ctrl + V', kind: 'submit' })
-  await clock.settle()
-  expect(runs).toContain('setconf STT_HOTKEY ctrl+alt+v')
-
-  await ui.press({ key: 'row-hotkey' } as any)
-  await clock.settle()
-  await ui.input({ key: 'edit', text: 'off', kind: 'submit' })
-  await clock.settle()
-  expect(runs).toContain('setconf STT_HOTKEY off')
   await ui.unmount()
 })

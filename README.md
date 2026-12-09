@@ -77,7 +77,7 @@ STT_MIC=:0
 STT_MAX_SECONDS=300
 STT_VAD=sava          # sava | off
 STT_VAD_MODEL=q8      # q8 | q4 | fp32
-STT_AUTO_STOP=1       # 1 | 0
+STT_AUTO_STOP=2       # giây im lặng rồi tự dừng; 0 = tắt
 STT_HOTKEY='ctrl+x v' # phím tắt; off = tắt
 EOF
 chmod 600 ~/.config/flowvoice/config
@@ -89,7 +89,7 @@ Xem danh sách mic: `ffmpeg -f avfoundation -list_devices true -i ""` — `STT_M
 
 Mặc định **`ctrl+x v`** (bấm `ctrl+x`, thả, rồi `v`) — plugin tự bắt phím ở ô prompt, không cần sửa `keybindings.json`, chạy trên mọi terminal.
 
-Đổi phím: `/flowvoice config` → dòng **Phím tắt** — `←→` chọn nhanh, `Enter` gõ tay. Hoặc `STT_HOTKEY` trong file config.
+Đổi phím: `/flowvoice config` → dòng **Phím tắt** → `Enter` rồi **bấm luôn tổ hợp muốn dùng** (vd `ctrl+alt+v`, hoặc `ctrl+x` rồi `v`); `Esc` huỷ, `←→` chọn nhanh preset. Hoặc `STT_HOTKEY` trong file config.
 
 | Giá trị | Ghi chú |
 | --- | --- |
@@ -127,7 +127,7 @@ Gỡ hẳn cấu hình: `rm -rf ~/.config/flowvoice`.
 - Thanh powerline bấm chuột được: `● Ghi âm` · `■ Dừng` (dừng & chèn) · `✕ Huỷ` · `✦ haiku` (bật/tắt sửa lỗi) · `⚙` (cấu hình). Trạng thái: `⫽ FLOWVOICE` (chờ) → `● REC` + sóng âm + đồng hồ → `⠋ STT` → `✦ HAIKU` → `✓ ĐÃ CHÈN` / `✗ LỖI`.
 - **Chế độ stream** (mặc định): cắt đoạn ở chỗ ngừng nói (~0,6 giây) và nhận dạng từng đoạn; chữ hiện dần dưới thanh. Dừng thì chỉ chờ đoạn cuối. `/flowvoice mode` đổi sang **batch** (nói xong mới nhận dạng cả bài).
 - **Sửa lỗi bằng Claude** (mặc định bật): sau STT, gọi `haiku` qua chính tài khoản của session để sửa từ nghe nhầm theo ngữ cảnh — tin nhắn gần đây, file/lệnh vừa dùng, tên dự án/branch/package, đầu `CLAUDE.md`, và glossary (`~/.config/flowvoice/glossary.txt` toàn cục, `.claude/voice-glossary.txt` của dự án — mỗi dòng một từ/cụm). Model lỗi hoặc lạc đề thì chèn nguyên văn STT. `/flowvoice refine` bật/tắt.
-- **SAVA**: cắt đoạn theo tiếng người thay vì âm lượng ⇒ tiếng quạt/gõ phím không bị gửi STT; không ai nói thì không gọi STT. **Tự dừng khi nói xong** (bật): SAVA báo hết lượt nói ⇒ tự dừng + chèn.
+- **SAVA**: cắt đoạn theo tiếng người thay vì âm lượng ⇒ tiếng quạt/gõ phím không bị gửi STT; không ai nói thì không gọi STT. **Tự dừng khi nói xong**: SAVA báo hết lượt nói *và* im lặng đủ `STT_AUTO_STOP` giây (mặc định 2) ⇒ tự dừng + chèn; ngắt giữa câu (SAVA chưa thấy hết lượt) cần im gấp đôi.
 
 ## Sự cố thường gặp
 
@@ -150,4 +150,4 @@ claude plugin test ./flowvoice-cc-mod
 ```
 
 ---
-© FlowOps — Công ty CP Công nghệ FlowOps · https://flowops.vn. Phần VAD dùng mã [inworld-sava-web](https://github.com/vpalmisano/inworld-sava-web) (ISC) và model Inworld SAVA.
+© FlowOps — Công ty CP Công nghệ FlowOps · https://flowops.vn. Giấy phép [Apache 2.0](LICENSE). Phần VAD dùng mã [inworld-sava-web](https://github.com/vpalmisano/inworld-sava-web) (ISC) và model Inworld SAVA.

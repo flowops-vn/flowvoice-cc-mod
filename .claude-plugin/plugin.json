@@ -2,6 +2,7 @@
   "name": "flowvoice",
   "version": "1.3.0",
   "description": "FlowVoice by FlowOps — nói là chảy thành chữ. Voice mode cho Claude Code: thanh powerline + sóng âm, nhận biết tiếng nói Inworld SAVA (ONNX, chạy tại máy), STT tương thích OpenAI, Claude sửa lỗi theo ngữ cảnh dự án.",
+  "license": "Apache-2.0",
   "types": "./types/index.d.ts",
   "author": {
     "name": "FlowOps",

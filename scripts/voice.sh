@@ -9,13 +9,14 @@
 #   STT_MAX_SECONDS=300
 #   STT_VAD=sava             # sava | off — Inworld SAVA (ONNX) nhận biết tiếng nói + hết lượt nói
 #   STT_VAD_MODEL=q8         # q8 | q4 | fp32
-#   STT_AUTO_STOP=1          # 1 ⇒ nói xong (SAVA báo hết lượt) thì tự dừng + chèn
+#   STT_AUTO_STOP=2          # giây im lặng sau tiếng nói cuối thì tự dừng + chèn (SAVA báo hết lượt;
+#                            # ngắt giữa câu cần gấp đôi); 0 = tắt
 #   STT_HOTKEY='ctrl+x v'    # phím tắt bật/tắt ghi (mod tự bắt): ctrl+x v | ctrl+alt+v | alt+v | off
 set -u
 CONF="${HOME}/.config/flowvoice/config"
 [ -f "$CONF" ] && . "$CONF"
 : "${STT_BASE_URL:=https://api.openai.com/v1}" "${STT_MODEL:=whisper-1}" "${STT_LANGUAGE:=}"
-: "${STT_MIC:=:0}" "${STT_MAX_SECONDS:=300}" "${STT_VAD:=sava}" "${STT_VAD_MODEL:=q8}" "${STT_AUTO_STOP:=1}"
+: "${STT_MIC:=:0}" "${STT_MAX_SECONDS:=300}" "${STT_VAD:=sava}" "${STT_VAD_MODEL:=q8}" "${STT_AUTO_STOP:=2}"
 : "${STT_HOTKEY=ctrl+x v}"   # rỗng / off = tắt phím tắt
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VAD_HOME="${HOME}/.config/flowvoice/vad"

@@ -23,8 +23,8 @@ const partial = atom({ plugin: 'flowvoice', key: 'partial' } as const, '')
 const mode = atom({ plugin: 'flowvoice', key: 'mode' } as const, 'stream')
 const refine = atom({ plugin: 'flowvoice', key: 'refine' } as const, true)
 const DEFAULT_HOTKEY = 'ctrl+x v'
-const EMPTY_CFG: VoiceConfig = { baseUrl: '', model: '', language: '', mic: ':0', maxSeconds: '300', refineModel: 'haiku', keyMask: '', vad: 'sava', vadModel: 'q8', autoStop: '2', hotkey: DEFAULT_HOTKEY, vadReady: '0' }
-const cfg = atom({ plugin: 'flowvoice', key: 'cfg' } as const, EMPTY_CFG, { shape: 'cfg-3' })
+const EMPTY_CFG: VoiceConfig = { engine: 'api', localReady: '0', baseUrl: '', model: '', language: '', mic: ':0', maxSeconds: '300', refineModel: 'haiku', keyMask: '', vad: 'sava', vadModel: 'q8', autoStop: '2', hotkey: DEFAULT_HOTKEY, vadReady: '0' }
+const cfg = atom({ plugin: 'flowvoice', key: 'cfg' } as const, EMPTY_CFG, { shape: 'cfg-4' })
 const cfgModels = atom({ plugin: 'flowvoice', key: 'cfgModels' } as const, [], { shape: 'models-1' })
 const cfgMics = atom({ plugin: 'flowvoice', key: 'cfgMics' } as const, [], { shape: 'mics-1' })
 const cfgNote = atom({ plugin: 'flowvoice', key: 'cfgNote' } as const, '')
@@ -74,6 +74,8 @@ const TALK = 0.42 // ~ -40 dB
 const PAUSE_TICKS = 8 // 640 ms im lặng ⇒ chốt đoạn
 const MAX_SEG_TICKS = 150 // 12 s ⇒ chốt cưỡng bức
 const PARTIAL_EVERY = 14 // ~1,1 s giữa hai lần nhận dạng tạm
+const PARTIAL_EVERY_LOCAL = 8 // 0,64 s: chạy tại máy, không tốn mạng
+let partialEvery = PARTIAL_EVERY
 const BARS = ' ▁▂▃▄▅▆▇█'
 const SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 const SEP = '' // powerline mũi tên
@@ -223,7 +225,7 @@ async function onLevels($: EngineInterface, fresh: number[], n: number) {
   } else if (!l.segSpeech && len > 25) {
     // Im lặng dài ở đầu đoạn: dời điểm bắt đầu, giữ 240 ms trước tiếng nói.
     l.segStart = secs(n - 3)
-  } else if (l.segSpeech && !l.partialBusy && n - l.lastPartialTick >= PARTIAL_EVERY) {
+  } else if (l.segSpeech && !l.partialBusy && n - l.lastPartialTick >= partialEvery) {
     requestPartial($, l, n)
   }
 }
@@ -237,7 +239,7 @@ async function onVad($: EngineInterface, ev: string[], n: number) {
     if (!l) return
     l.segStart = Number(ev[1]) || 0
     l.segSpeech = true
-    l.lastPartialTick = n - PARTIAL_EVERY + 4 // nhận dạng tạm sớm sau khi mở đoạn
+    l.lastPartialTick = n - partialEvery + 4 // nhận dạng tạm sớm sau khi mở đoạn
     return
   }
   if (ev[0] === 'T') {
@@ -261,7 +263,7 @@ async function onVad($: EngineInterface, ev: string[], n: number) {
     l.segId += 1
     l.lastPartialTick = n
     await update($, partial, () => '')
-  } else if (!l.partialBusy && n - l.lastPartialTick >= PARTIAL_EVERY) requestPartial($, l, n)
+  } else if (!l.partialBusy && n - l.lastPartialTick >= partialEvery) requestPartial($, l, n)
 }
 
 // Giây im lặng cần trước khi tự dừng; 0 = tắt. Giá trị cũ '1' (bật) giữ nghĩa 1 giây.
@@ -548,6 +550,7 @@ async function loadConfig($: EngineInterface) {
   try {
     const v = JSON.parse(r.stdout) as VoiceConfig
     hotkey = normHotkey(v.hotkey ?? DEFAULT_HOTKEY) ?? DEFAULT_HOTKEY
+    partialEvery = v.engine === 'local' ? PARTIAL_EVERY_LOCAL : PARTIAL_EVERY
     await update($, cfg, () => ({ ...EMPTY_CFG, ...v, hotkey }))
   } catch {
     // giữ bản cũ
@@ -660,6 +663,7 @@ function onCaptureKey($: EngineInterface, e: { key: string; ctrl?: true; shift?:
 }
 
 async function loadModels($: EngineInterface) {
+  if ((await read($, cfg)).engine === 'local') return checkLocal($)
   const r = await run($, ['models'], 15_000).catch((cause: unknown) => ({ exitCode: 1, stdout: '', stderr: String(cause) }))
   if (r.exitCode !== 0) {
     await update($, cfgModels, () => [])
@@ -672,6 +676,11 @@ async function loadModels($: EngineInterface) {
   const ids = lines.filter(l => !l.startsWith('#'))
   await update($, cfgModels, () => ids)
   await update($, cfgNote, () => `✓ Kết nối STT được · ${ids.length} model · ${(time * 1000).toFixed(0)} ms`)
+}
+
+async function checkLocal($: EngineInterface) {
+  const r = await run($, ['local-check'], 60_000).catch((cause: unknown) => ({ exitCode: 1, stdout: '', stderr: String(cause) }))
+  await update($, cfgNote, () => (r.exitCode === 0 ? `✓ TinyASR tại máy sẵn sàng · ${r.stdout.trim()}` : `✗ TinyASR: ${r.stderr.trim().slice(0, 160)}`))
 }
 
 async function loadMics($: EngineInterface) {
@@ -688,6 +697,7 @@ async function loadMics($: EngineInterface) {
 }
 
 const CFG_LABEL: Record<string, string> = {
+  STT_ENGINE: 'nguồn nhận dạng',
   STT_BASE_URL: 'API URL',
   STT_API_KEY: 'API key',
   STT_MODEL: 'model STT',
@@ -787,11 +797,17 @@ function buildRows(
   })
   const modelOpts = [...new Set([c.model, ...models].filter(Boolean))].map(v => ({ value: v, label: v }))
   const micOpts = mics.length ? mics.map(m => ({ value: m.id, label: m.name })) : [{ value: c.mic || ':0', label: c.mic || ':0' }]
-  const STT = 'Nhận dạng giọng nói · STT tương thích OpenAI'
+  const isLocal = c.engine === 'local'
+  const STT = isLocal ? 'Nhận dạng giọng nói · tại máy, âm thanh không rời máy' : 'Nhận dạng giọng nói · STT tương thích OpenAI'
   const AI = 'Sửa lỗi bằng Claude · theo ngữ cảnh session và dự án'
   const REC = 'Ghi âm'
 
-  return [
+  const engineOpts = [
+    { value: 'api', label: 'API — dịch vụ tương thích OpenAI' },
+    { value: 'local', label: c.localReady === '1' ? 'Tại máy — TinyASR tiếng Việt' : 'Tại máy — TinyASR, chưa cài (Enter để cài)' },
+  ]
+  const rows: Row[] = [
+    { id: 'engine', section: STT, label: 'Nguồn', kind: 'choice', ...choice(engineOpts, isLocal ? 'local' : 'api'), target: 'STT_ENGINE' },
     { id: 'url', section: STT, label: 'API URL', kind: 'text', display: c.baseUrl, editValue: c.baseUrl, placeholder: 'https://api.openai.com/v1', target: 'STT_BASE_URL' },
     { id: 'key', section: STT, label: 'API key', kind: 'secret', display: c.keyMask ? `${c.keyMask} · đã lưu` : '', placeholder: 'chưa có', target: 'STT_API_KEY' },
     { id: 'model', section: STT, label: 'Model', kind: 'choice', ...choice(modelOpts.length ? modelOpts : [{ value: c.model, label: c.model || '—' }], c.model), editValue: c.model, placeholder: 'tên model', target: 'STT_MODEL' },
@@ -806,6 +822,8 @@ function buildRows(
     { id: 'hotkey', section: REC, label: 'Phím tắt', kind: 'choice', ...choice(hotkeyOpts(c.hotkey), c.hotkey), target: 'STT_HOTKEY' },
     { id: 'mode', section: REC, label: 'Chế độ', kind: 'choice', ...choice([{ value: 'stream', label: 'Stream — chữ hiện dần khi nói' }, { value: 'batch', label: 'Batch — nói xong mới nhận dạng' }], isStream ? 'stream' : 'batch'), target: 'mode' },
   ]
+  // Chạy tại máy thì không có URL / key / model / ngôn ngữ để chỉnh.
+  return isLocal ? rows.filter(r => !['url', 'key', 'model', 'lang'].includes(r.id)) : rows
 }
 
 function autoStopOpts(cur: string) {
@@ -826,6 +844,7 @@ async function applyRow($: EngineInterface, r: Row, v: string) {
 
   await saveConfig($, r.target, v)
   const c = await read($, cfg)
+  if (r.target === 'STT_ENGINE') return c.engine === 'local' && c.localReady !== '1' ? setupLocal($) : loadModels($)
   if ((r.target === 'STT_VAD' || r.target === 'STT_VAD_MODEL') && c.vad !== 'off' && c.vadReady !== '1') await setupVad($)
 }
 
@@ -837,6 +856,14 @@ async function setupVad($: EngineInterface) {
   await update($, cfgNote, () => (r.exitCode === 0 ? `✓ SAVA sẵn sàng · ${r.stdout.trim().replace(/^ok /, '')}` : `✗ Cài SAVA lỗi: ${r.stderr.trim().split('\n').pop()?.slice(0, 160)}`))
 }
 
+// Tải model TinyASR + build (một lần).
+async function setupLocal($: EngineInterface) {
+  await update($, cfgNote, () => '… Đang cài TinyASR tại máy (tải ~35 MB rồi build bằng Rust)')
+  const r = await run($, ['local-setup'], 600_000).catch((cause: unknown) => ({ exitCode: 1, stdout: '', stderr: String(cause) }))
+  await loadConfig($)
+  await update($, cfgNote, () => (r.exitCode === 0 ? `✓ TinyASR tại máy sẵn sàng · ${r.stdout.trim()}` : `✗ Cài TinyASR lỗi: ${r.stderr.trim().split('\n').pop()?.slice(0, 160)}`))
+}
+
 async function cycle($: EngineInterface, r: Row, dir: number) {
   const o = r.options ?? []
   if (!o.length) return
@@ -846,6 +873,7 @@ async function cycle($: EngineInterface, r: Row, dir: number) {
 }
 
 async function activate($: EngineInterface, r: Row) {
+  if (r.id === 'engine' && r.current === 'local' && (await read($, cfg)).localReady !== '1') return setupLocal($)
   if (r.id === 'vad' && r.current === 'sava' && (await read($, cfg)).vadReady !== '1') return setupVad($)
   if (r.id === 'hotkey') {
     await update($, cfgNote, () => '⌨ Bấm tổ hợp phím muốn dùng (vd ctrl+alt+v, hoặc ctrl+x rồi v) · Esc huỷ')

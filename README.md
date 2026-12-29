@@ -30,7 +30,7 @@ Voice mode cho [Claude Code](https://claude.com/claude-code) của [FlowOps](htt
 | `ffmpeg` | ghi âm | `brew install ffmpeg` |
 | Node.js (tuỳ chọn) | chỉ cần cho nhận biết tiếng nói SAVA | `brew install node` |
 | Font Nerd Font / Powerline (khuyên dùng) | để ký tự `` của thanh powerline hiện đúng | `brew install --cask font-jetbrains-mono-nerd-font` rồi chọn font trong terminal |
-| Một dịch vụ STT tương thích OpenAI | cần API URL + API key | vd `https://api.openai.com/v1` + model `whisper-1` |
+| Một dịch vụ STT tương thích OpenAI, hoặc TinyASR tại máy ([mục 7](#7-tuỳ-chọn-nhận-dạng-tại-máy--tinyasr-tiếng-việt)) | dịch vụ cần API URL + API key | vd `https://api.openai.com/v1` + model `whisper-1` |
 
 ### 2. Cài plugin
 
@@ -69,6 +69,7 @@ Cấu hình lưu ở `~/.config/flowvoice/config`, sửa tay cũng được:
 ```bash
 mkdir -p ~/.config/flowvoice
 cat > ~/.config/flowvoice/config <<'EOF'
+STT_ENGINE=api        # api | local (TinyASR tại máy)
 STT_BASE_URL=https://api.openai.com/v1
 STT_API_KEY=sk-...
 STT_MODEL=whisper-1
@@ -108,6 +109,20 @@ bash ~/.claude/plugins/cache/flowops-local/flowvoice/*/scripts/voice.sh vad-setu
 ```
 
 Chưa cài / tắt ⇒ cắt đoạn theo âm lượng.
+
+### 7. (Tuỳ chọn) Nhận dạng tại máy — TinyASR tiếng Việt
+
+Không cần API key, âm thanh không rời máy (bước ✦ sửa lỗi vẫn gửi *chữ* cho Claude; tắt được). Chỉ tiếng Việt.
+
+`/flowvoice config` → **Nguồn** → *Tại máy* → Enter: tải model (~35 MB), build một lần, cài vào `~/.config/flowvoice/tinyasr` (~45 MB). Cần [Rust](https://rustup.rs). Hoặc đặt `STT_ENGINE=local` trong file config rồi:
+
+```bash
+bash ~/.claude/plugins/cache/flowops-local/flowvoice/*/scripts/voice.sh local-setup
+```
+
+- Model là bản FlowOps fine-tune từ TinyASR tiếng Việt, INT4, tải từ [release `tinyasr-vi-1`](https://github.com/flowops-vn/flowvoice-cc-mod/releases/tag/tinyasr-vi-1). Muốn dùng file `.tzf` khác: `local-setup <đường dẫn>`.
+- Chạy trên CPU, mỗi đoạn một lần rồi thoát: không có tiến trình nền, lúc rảnh không tốn RAM.
+- [TinyASR](https://github.com/dkaraush/tinyasr) và model dùng giấy phép GPL-3.0, nên được build tại máy và chạy thành tiến trình riêng, không nằm trong repo này.
 
 ### Cập nhật · gỡ
 

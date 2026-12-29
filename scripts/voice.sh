@@ -1,6 +1,7 @@
 #!/bin/bash
-# voice.sh record|halt|segment|stop|cancel|cleanup|context|getconf|setconf|models|mics|vad-setup — ghi mic (ffmpeg avfoundation) + gửi STT tương thích OpenAI.
+# voice.sh record|halt|segment|stop|cancel|cleanup|context|getconf|setconf|models|mics|vad-setup|local-setup|local-check — ghi mic (ffmpeg avfoundation) + nhận dạng: STT tương thích OpenAI, hoặc TinyASR tại máy.
 # Cấu hình: ~/.config/flowvoice/config (chmod 600)
+#   STT_ENGINE=api           # api | local — local: TinyASR tiếng Việt chạy tại máy, âm thanh không rời máy
 #   STT_BASE_URL=https://stt.flowops.vn/v1
 #   STT_API_KEY=sk-...
 #   STT_MODEL=cohere-transcribe-2.0-nano
@@ -15,7 +16,7 @@
 set -u
 CONF="${HOME}/.config/flowvoice/config"
 [ -f "$CONF" ] && . "$CONF"
-: "${STT_BASE_URL:=https://api.openai.com/v1}" "${STT_MODEL:=whisper-1}" "${STT_LANGUAGE:=}"
+: "${STT_ENGINE:=api}" "${STT_BASE_URL:=https://api.openai.com/v1}" "${STT_MODEL:=whisper-1}" "${STT_LANGUAGE:=}"
 : "${STT_MIC:=:0}" "${STT_MAX_SECONDS:=300}" "${STT_VAD:=sava}" "${STT_VAD_MODEL:=q8}" "${STT_AUTO_STOP:=2}"
 : "${STT_HOTKEY=ctrl+x v}"   # rỗng / off = tắt phím tắt
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,6 +30,9 @@ vad_ready() {
 FFMPEG="$(command -v ffmpeg || echo /opt/homebrew/bin/ffmpeg)"
 RUN="${TMPDIR:-/tmp}/flowvoice-$(id -u)"
 mkdir -p "$RUN"; chmod 700 "$RUN"
+# TinyASR tại máy (scripts/tinyasr): mỗi đoạn chạy một lần rồi thoát.
+LOCAL_HOME="${HOME}/.config/flowvoice/tinyasr"; LOCAL="$LOCAL_HOME/flowvoice-tinyasr"
+local_ready() { [ -x "$LOCAL" ] && [ -s "$LOCAL_HOME/vi.tzf" ]; }
 AUDIO="$RUN/rec.mp3"; PID="$RUN/ffmpeg.pid"; LOG="$RUN/ffmpeg.log"
 
 stop_ffmpeg() {
@@ -39,7 +43,14 @@ stop_ffmpeg() {
   kill -KILL "$p" 2>/dev/null; return 0
 }
 
+# transcribe_local <file> [<giây bắt đầu>] [<thời lượng>] — giải nén ra PCM cho TinyASR; in chữ.
+transcribe_local() {
+  local_ready || { echo "Chưa cài TinyASR — /flowvoice config → Nguồn → Enter" >&2; return 6; }
+  "$FFMPEG" -nostdin -loglevel error -ss "${2:-0}" ${3:+-t "$3"} -i "$1" -ac 1 -ar 16000 -f f32le pipe:1 2>/dev/null | "$LOCAL"
+}
+
 transcribe_file() {
+  [ "$STT_ENGINE" = local ] && { transcribe_local "$1"; return; }
   [ -n "${STT_API_KEY:-}" ] || { echo "Thiếu STT_API_KEY trong $CONF" >&2; return 6; }
   local args=(-sS --max-time 120 -H @- -F "model=$STT_MODEL" -F "file=@$1" -F response_format=json)
   [ -n "$STT_LANGUAGE" ] && args+=(-F "language=$STT_LANGUAGE")
@@ -76,6 +87,7 @@ case "${1:-}" in
     # segment <giây bắt đầu> [<thời lượng>] [<prompt>] — cắt từ file đang ghi (có thể còn
     # đang lớn dần) rồi nhận dạng; in chữ.
     [ -s "$AUDIO" ] || { echo "Chưa có âm thanh" >&2; exit 5; }
+    [ "$STT_ENGINE" = local ] && { transcribe_local "$AUDIO" "${2:-0}" "${3:-}"; exit; }
     seg="$RUN/seg-$$.mp3"
     "$FFMPEG" -nostdin -y -loglevel error -ss "${2:-0}" ${3:+-t "$3"} -i "$AUDIO" -c copy "$seg" 2>/dev/null
     [ -s "$seg" ] || { rm -f "$seg"; exit 0; }
@@ -103,6 +115,7 @@ case "${1:-}" in
     STT_API_KEY="${STT_API_KEY:-}" STT_BASE_URL="$STT_BASE_URL" STT_MODEL="$STT_MODEL" STT_LANGUAGE="$STT_LANGUAGE" \
     STT_MIC="$STT_MIC" STT_MAX_SECONDS="$STT_MAX_SECONDS" STT_REFINE_MODEL="${STT_REFINE_MODEL:-haiku}" \
     STT_VAD="$STT_VAD" STT_VAD_MODEL="$STT_VAD_MODEL" STT_AUTO_STOP="$STT_AUTO_STOP" STT_HOTKEY="$STT_HOTKEY" VAD_READY="$(vad_ready && echo 1 || echo 0)" \
+    STT_ENGINE="$STT_ENGINE" LOCAL_READY="$(local_ready && echo 1 || echo 0)" \
     /usr/bin/python3 -I -c '
 import os, json
 k = os.environ["STT_API_KEY"]
@@ -111,10 +124,11 @@ print(json.dumps({"baseUrl": os.environ["STT_BASE_URL"], "model": os.environ["ST
   "language": os.environ["STT_LANGUAGE"], "mic": os.environ["STT_MIC"],
   "maxSeconds": os.environ["STT_MAX_SECONDS"], "refineModel": os.environ["STT_REFINE_MODEL"],
   "keyMask": mask, "vad": os.environ["STT_VAD"], "vadModel": os.environ["STT_VAD_MODEL"],
-  "autoStop": os.environ["STT_AUTO_STOP"], "hotkey": os.environ["STT_HOTKEY"], "vadReady": os.environ["VAD_READY"]}, ensure_ascii=False))' ;;
+  "autoStop": os.environ["STT_AUTO_STOP"], "hotkey": os.environ["STT_HOTKEY"], "vadReady": os.environ["VAD_READY"],
+  "engine": os.environ["STT_ENGINE"], "localReady": os.environ["LOCAL_READY"]}, ensure_ascii=False))' ;;
   setconf)
     # setconf KEY VALUE — chỉ các khoá cho phép; ghi KEY='value' (quote an toàn), chmod 600.
-    case "${2:-}" in STT_BASE_URL|STT_API_KEY|STT_MODEL|STT_LANGUAGE|STT_MIC|STT_MAX_SECONDS|STT_REFINE_MODEL|STT_VAD|STT_VAD_MODEL|STT_AUTO_STOP|STT_HOTKEY) ;; *) echo "Khoá không hợp lệ: ${2:-}" >&2; exit 2 ;; esac
+    case "${2:-}" in STT_ENGINE|STT_BASE_URL|STT_API_KEY|STT_MODEL|STT_LANGUAGE|STT_MIC|STT_MAX_SECONDS|STT_REFINE_MODEL|STT_VAD|STT_VAD_MODEL|STT_AUTO_STOP|STT_HOTKEY) ;; *) echo "Khoá không hợp lệ: ${2:-}" >&2; exit 2 ;; esac
     mkdir -p "$(dirname "$CONF")"; touch "$CONF"; chmod 600 "$CONF"
     v="${3:-}"; [ "$v" = "-" ] && v=$(cat)   # "-" ⇒ đọc giá trị từ stdin (khoá API không lộ trên argv)
     CONF="$CONF" K="$2" V="$v" /usr/bin/python3 -I -c '
@@ -157,7 +171,13 @@ print("ok")' ;;
       [ -s "models/$f" ] || { echo "Tải $f lỗi" >&2; exit 4; }
     done
     echo "ok $(vad_file)" ;;
+  local-setup)
+    # Tải + build TinyASR tiếng Việt (bản fine-tune của FlowOps): local-setup [<vi.tzf khác>]
+    exec /bin/bash "$HERE/tinyasr/setup.sh" "$LOCAL_HOME" "${2:-}" ;;
+  local-check)
+    local_ready || { echo "Chưa cài TinyASR" >&2; exit 6; }
+    "$LOCAL" </dev/null >/dev/null && echo "vi.tzf" ;;
   cleanup)
     rm -f "$AUDIO" "$RUN"/seg-*.mp3; echo ok ;;
-  *) echo "usage: voice.sh record|halt|segment|stop|cancel|cleanup|context|getconf|setconf|models|mics" >&2; exit 1 ;;
+  *) echo "usage: voice.sh record|halt|segment|stop|cancel|cleanup|context|getconf|setconf|models|mics|vad-setup|local-setup|local-check" >&2; exit 1 ;;
 esac

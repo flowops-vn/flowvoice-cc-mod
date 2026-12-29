@@ -1,4 +1,8 @@
 export type VoiceConfig = {
+  /** api: dịch vụ tương thích OpenAI | local: TinyASR tiếng Việt chạy tại máy */
+  engine: string
+  /** '1' ⇒ đã cài TinyASR tại máy */
+  localReady: string
   baseUrl: string
   model: string
   language: string

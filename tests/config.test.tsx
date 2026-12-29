@@ -45,7 +45,7 @@ test('pane cấu hình: chọn giá trị, sửa ô chữ, lưu key qua stdin, b
   await clock.settle()
   const ui = await $.ui.mount(PANE)
   expect(await ui.find({ type: 'Text', text: /Kết nối STT được · 2 model/ })).toBeDefined()
-  expect((await ui.find({ type: 'Text', text: /▸ API URL/ }))?.text).toContain('▸ API URL')
+  expect((await ui.find({ type: 'Text', text: /▸ Nguồn/ }))?.text).toContain('▸ Nguồn')
   expect(await ui.find({ type: 'Text', text: /↑↓ jk/ })).toBeDefined()
 
   // dòng lựa chọn: bấm = sang giá trị kế (Haiku → Sonnet), dòng chọn dời theo

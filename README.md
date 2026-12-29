@@ -114,7 +114,7 @@ Chưa cài / tắt ⇒ cắt đoạn theo âm lượng.
 
 Không cần API key, âm thanh không rời máy (bước ✦ sửa lỗi vẫn gửi *chữ* cho Claude; tắt được). Chỉ tiếng Việt.
 
-`/flowvoice config` → **Nguồn** → *Tại máy* → Enter: tải model (~35 MB), build một lần, cài vào `~/.config/flowvoice/tinyasr` (~45 MB). Cần [Rust](https://rustup.rs). Hoặc đặt `STT_ENGINE=local` trong file config rồi:
+`/flowvoice config` → **Nguồn** → *Tại máy* → Enter: tải model một lần (~35 MB) vào `~/.config/flowvoice/tinyasr`. Cần máy Mac chip Apple, macOS 15 trở lên; không phải cài thêm gì. Hoặc đặt `STT_ENGINE=local` trong file config rồi:
 
 ```bash
 bash ~/.claude/plugins/cache/flowops-local/flowvoice/*/scripts/voice.sh local-setup
@@ -122,7 +122,8 @@ bash ~/.claude/plugins/cache/flowops-local/flowvoice/*/scripts/voice.sh local-se
 
 - Model là bản FlowOps fine-tune từ TinyASR tiếng Việt, INT4, tải từ [release `tinyasr-vi-1`](https://github.com/flowops-vn/flowvoice-cc-mod/releases/tag/tinyasr-vi-1). Muốn dùng file `.tzf` khác: `local-setup <đường dẫn>`.
 - Chạy trên CPU, mỗi đoạn một lần rồi thoát: không có tiến trình nền, lúc rảnh không tốn RAM.
-- [TinyASR](https://github.com/dkaraush/tinyasr) và model dùng giấy phép GPL-3.0, nên được build tại máy và chạy thành tiến trình riêng, không nằm trong repo này.
+- Phần nhận dạng là [TinyASR](https://github.com/dkaraush/tinyasr) viết lại bằng [Blood](https://blood-lang.org), build sẵn trong plugin (`scripts/tinyasr/flowvoice-tinyasr`, ~600 KB). Sửa mã trong `scripts/tinyasr/src` thì chạy `scripts/tinyasr/build.sh`.
+- `scripts/tinyasr` và model dùng giấy phép [GPL-3.0](scripts/tinyasr/LICENSE) như TinyASR gốc, và chạy thành tiến trình riêng.
 
 ### Cập nhật · gỡ
 
@@ -165,4 +166,4 @@ claude plugin test ./flowvoice-cc-mod
 ```
 
 ---
-© FlowOps — Công ty CP Công nghệ FlowOps · https://flowops.vn. Giấy phép [Apache 2.0](LICENSE). Phần VAD dùng mã [inworld-sava-web](https://github.com/vpalmisano/inworld-sava-web) (ISC) và model Inworld SAVA.
+© FlowOps — Công ty CP Công nghệ FlowOps · https://flowops.vn. Giấy phép [Apache 2.0](LICENSE), riêng `scripts/tinyasr` là [GPL-3.0](scripts/tinyasr/LICENSE). Phần VAD dùng mã [inworld-sava-web](https://github.com/vpalmisano/inworld-sava-web) (ISC) và model Inworld SAVA.

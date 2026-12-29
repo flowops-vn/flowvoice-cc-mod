@@ -31,8 +31,8 @@ FFMPEG="$(command -v ffmpeg || echo /opt/homebrew/bin/ffmpeg)"
 RUN="${TMPDIR:-/tmp}/flowvoice-$(id -u)"
 mkdir -p "$RUN"; chmod 700 "$RUN"
 # TinyASR tại máy (scripts/tinyasr): mỗi đoạn chạy một lần rồi thoát.
-LOCAL_HOME="${HOME}/.config/flowvoice/tinyasr"; LOCAL="$LOCAL_HOME/flowvoice-tinyasr"
-local_ready() { [ -x "$LOCAL" ] && [ -s "$LOCAL_HOME/vi.tzf" ]; }
+LOCAL="$HERE/tinyasr/flowvoice-tinyasr"; LOCAL_HOME="${HOME}/.config/flowvoice/tinyasr"; LOCAL_MODEL="$LOCAL_HOME/vi.tzf"
+local_ready() { [ -x "$LOCAL" ] && [ -s "$LOCAL_MODEL" ]; }
 AUDIO="$RUN/rec.mp3"; PID="$RUN/ffmpeg.pid"; LOG="$RUN/ffmpeg.log"
 
 stop_ffmpeg() {
@@ -46,7 +46,7 @@ stop_ffmpeg() {
 # transcribe_local <file> [<giây bắt đầu>] [<thời lượng>] — giải nén ra PCM cho TinyASR; in chữ.
 transcribe_local() {
   local_ready || { echo "Chưa cài TinyASR — /flowvoice config → Nguồn → Enter" >&2; return 6; }
-  "$FFMPEG" -nostdin -loglevel error -ss "${2:-0}" ${3:+-t "$3"} -i "$1" -ac 1 -ar 16000 -f f32le pipe:1 2>/dev/null | "$LOCAL"
+  "$FFMPEG" -nostdin -loglevel error -ss "${2:-0}" ${3:+-t "$3"} -i "$1" -ac 1 -ar 16000 -f f32le pipe:1 2>/dev/null | "$LOCAL" "$LOCAL_MODEL"
 }
 
 transcribe_file() {
@@ -172,11 +172,11 @@ print("ok")' ;;
     done
     echo "ok $(vad_file)" ;;
   local-setup)
-    # Tải + build TinyASR tiếng Việt (bản fine-tune của FlowOps): local-setup [<vi.tzf khác>]
-    exec /bin/bash "$HERE/tinyasr/setup.sh" "$LOCAL_HOME" "${2:-}" ;;
+    # Tải model TinyASR tiếng Việt (bản fine-tune của FlowOps): local-setup [<vi.tzf khác>]
+    exec /bin/bash "$HERE/tinyasr/setup.sh" "$LOCAL" "$LOCAL_HOME" "${2:-}" ;;
   local-check)
     local_ready || { echo "Chưa cài TinyASR" >&2; exit 6; }
-    "$LOCAL" </dev/null >/dev/null && echo "vi.tzf" ;;
+    "$LOCAL" "$LOCAL_MODEL" </dev/null >/dev/null && echo "vi.tzf" ;;
   cleanup)
     rm -f "$AUDIO" "$RUN"/seg-*.mp3; echo ok ;;
   *) echo "usage: voice.sh record|halt|segment|stop|cancel|cleanup|context|getconf|setconf|models|mics|vad-setup|local-setup|local-check" >&2; exit 1 ;;

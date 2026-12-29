@@ -1,0 +1,584 @@
+/// Encoder Zapformer (nhân quả, ngữ cảnh đầy đủ). Mọi mảng là t hàng x số kênh.
+namespace asr.zap
+
+const FW: u64 = 19 // số dải tần sau 3 lớp chập đầu
+const C3: u64 = 128 // số kênh vào ConvNeXt
+const NF: u64 = 64 // số tần số của mã hóa vị trí
+
+/// out[c] += tổng theo j < count của w[j * d + c] * x[j * d + c], d = out.len().
+@inline(never)
+@overflow(wrap)
+priv fn taps(mut out: [f32], w: [f32], x: [f32], count: u64) requires w.len() >= count * out.len() && x.len() >= count * out.len() {
+    let d: u64 = out.len()
+    let c: u64 = 0
+    while c + 64 <= d {
+        let a0: simd<f32, 8> = std.simd.f32x8.load_slice(out, c)
+        let a1: simd<f32, 8> = std.simd.f32x8.load_slice(out, c + 8)
+        let a2: simd<f32, 8> = std.simd.f32x8.load_slice(out, c + 16)
+        let a3: simd<f32, 8> = std.simd.f32x8.load_slice(out, c + 24)
+        let a4: simd<f32, 8> = std.simd.f32x8.load_slice(out, c + 32)
+        let a5: simd<f32, 8> = std.simd.f32x8.load_slice(out, c + 40)
+        let a6: simd<f32, 8> = std.simd.f32x8.load_slice(out, c + 48)
+        let a7: simd<f32, 8> = std.simd.f32x8.load_slice(out, c + 56)
+        for j in 0..count {
+            let u: [f32] = w[j * d + c..j * d + c + 64]
+            let v: [f32] = x[j * d + c..j * d + c + 64]
+            a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(u, 0), std.simd.f32x8.load_slice(v, 0), a0)
+            a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(u, 8), std.simd.f32x8.load_slice(v, 8), a1)
+            a2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(u, 16), std.simd.f32x8.load_slice(v, 16), a2)
+            a3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(u, 24), std.simd.f32x8.load_slice(v, 24), a3)
+            a4 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(u, 32), std.simd.f32x8.load_slice(v, 32), a4)
+            a5 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(u, 40), std.simd.f32x8.load_slice(v, 40), a5)
+            a6 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(u, 48), std.simd.f32x8.load_slice(v, 48), a6)
+            a7 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(u, 56), std.simd.f32x8.load_slice(v, 56), a7)
+        }
+        std.simd.f32x8.store_slice(a0, mut out, c)
+        std.simd.f32x8.store_slice(a1, mut out, c + 8)
+        std.simd.f32x8.store_slice(a2, mut out, c + 16)
+        std.simd.f32x8.store_slice(a3, mut out, c + 24)
+        std.simd.f32x8.store_slice(a4, mut out, c + 32)
+        std.simd.f32x8.store_slice(a5, mut out, c + 40)
+        std.simd.f32x8.store_slice(a6, mut out, c + 48)
+        std.simd.f32x8.store_slice(a7, mut out, c + 56)
+        c += 64
+    }
+    for j in 0..count {
+        for l in c..d {
+            out[l] = out[l] + w[j * d + l] * x[j * d + l]
+        }
+    }
+}
+
+// ───────────────────────────────────────────────────────────── chuẩn hóa
+
+@derive(Copy)
+priv struct RmsNorm {
+    scale: f32
+    eps2: f32
+}
+
+priv fn RmsNorm.load(z: asr.tzf.Tzf, b: [u8], k: str) -> RmsNorm fails { asr.tzf.BadModel } {
+    let eps: f32 = z.scalar(b, "$k.eps")?
+    RmsNorm { scale: z.scalar(b, "$k.scale")?, eps2: std.f32.max(eps * eps, 0.000000000001) }
+}
+
+priv fn RmsNorm.apply(r: RmsNorm, mut x: [f32], d: u64) {
+    let inv: f32 = 1.0 / d.to_f32()
+    for i in 0..x.len() / d {
+        let m: f32 = r.scale / std.f32.sqrt(asr.kern.sum_sq(x[i * d..(i + 1) * d]) * inv + r.eps2)
+        asr.kern.scale(mut x[i * d..(i + 1) * d], m)
+    }
+}
+
+/// Chuẩn hóa theo năng lượng tích lũy từ đầu câu.
+@derive(Copy)
+priv struct SeqNorm {
+    scale: f32
+    offset: f32
+    frames: f32
+    sum: f32
+}
+
+priv fn SeqNorm.load(z: asr.tzf.Tzf, b: [u8], k: str) -> SeqNorm fails { asr.tzf.BadModel } {
+    let rms: f32 = z.scalar(b, "$k.ballast_rms")?
+    let frames: f32 = 100.0 * std.f32.abs(z.scalar(b, "$k.ballast_frames")?)
+    SeqNorm { scale: z.scalar(b, "$k.scale")?, offset: z.scalar(b, "$k.offset")?, frames, sum: frames * rms * rms }
+}
+
+priv fn SeqNorm.apply(r: SeqNorm, mut x: [f32], d: u64) {
+    let inv: f32 = 1.0 / d.to_f32()
+    let run: f32 = r.sum
+    for i in 0..x.len() / d {
+        run += asr.kern.sum_sq(x[i * d..(i + 1) * d]) * inv
+        let len: f32 = r.frames + (i + 1).to_f32()
+        let m: f32 = r.scale * std.f32.sqrt(len / std.f32.max(run, 0.000000000001)) + r.offset
+        asr.kern.scale(mut x[i * d..(i + 1) * d], m)
+    }
+}
+
+// ───────────────────────────────────────────────────────────── lớp vào
+
+priv struct Embed {
+    c0: asr.kern.Linear
+    c1: asr.kern.Linear
+    c2: asr.kern.Linear
+    dw_w: Vec<f32> // 7 x 7 x 128
+    dw_b: Vec<f32>
+    pw1: asr.kern.Linear
+    pw2: asr.kern.Linear
+    out: asr.kern.Linear
+}
+
+/// Ma trận f32 với các cột đổi chỗ: cột p đọc cột (p % a) * b + p / a.
+priv fn permuted(z: asr.tzf.Tzf, b: [u8], k: str, n: u64, a: u64, c: u64) -> asr.kern.Linear fails { asr.tzf.BadModel } {
+    let kk: u64 = a * c
+    let v: Vec<f32> = z.vec(b, "$k.weight", n * kk)?
+    let w: Vec<f32> = asr.kern.zeros(n * kk)
+    for j in 0..n {
+        for p in 0..kk {
+            w[j * kk + p] = v[j * kk + (p % a) * c + p / a]
+        }
+    }
+    asr.kern.Linear { w: .F32(asr.kern.Packed.from_rows(w, n, kk, kk, 0)), b: z.vec(b, "$k.bias", n)? }
+}
+
+/// Chập 3x3 rồi Swash. Trả về (đầu ra với `pad` hàng 0 ở hai đầu, số hàng, số dải tần).
+priv fn conv3(x: [f32], t: u64, f: u64, cin: u64, lin: asr.kern.Linear, st: u64, sf: u64, pf: u64, pad: u64) -> (Vec<f32>, u64, u64) needs { std.tasks.Tasks } {
+    let to: u64 = (t - 3) / st + 1
+    let fo: u64 = (f + 2 * pf - 3) / sf + 1
+    let n: u64 = lin.n()
+    let kk: u64 = 9 * cin
+    let tb: u64 = std.num.clamp(asr.kern.div_ceil(to, 32), 1, asr.kern.div_ceil(262_144, fo * kk))
+    let y: Vec<f32> = asr.kern.zeros((to + 2 * pad) * fo * n)
+    std.tasks.par_for_chunks_mut(mut y[pad * fo * n..(pad + to) * fo * n], tb * fo * n) { blk, yo =>
+        let i0: u64 = blk * tb
+        let nb: u64 = yo.len() / (fo * n)
+        let col: Vec<f32> = asr.kern.zeros(nb * fo * kk)
+        for i in 0..nb {
+            for j in 0..fo {
+                let at: u64 = (i * fo + j) * kk
+                for a in 0..3 {
+                    for b in 0..3 {
+                        let g: u64 = j * sf + b
+                        if g >= pf && g - pf < f {
+                            let s: u64 = (((i0 + i) * st + a) * f + g - pf) * cin
+                            let d: u64 = at + (a * 3 + b) * cin
+                            let _ = std.slice.copy_from(mut col[d..d + cin], x[s..s + cin])
+                        }
+                    }
+                }
+            }
+        }
+        lin.apply_into(col, nb * fo, mut yo)
+        asr.kern.swash(mut yo)
+    }
+    (y, to, fo)
+}
+
+priv fn Embed.load(z: asr.tzf.Tzf, b: [u8], d0: u64) -> Embed needs { std.tasks.Tasks } fails { asr.tzf.BadModel } {
+    let cn: str = "encoder_embed.convnext"
+    let hid: u64 = 384
+    Embed {
+        c0: permuted(z, b, "encoder_embed.conv.0", 16, 1, 9)?
+        c1: permuted(z, b, "encoder_embed.conv.3", 64, 16, 9)?
+        c2: permuted(z, b, "encoder_embed.conv.5", C3, 64, 9)?
+        dw_w: asr.kern.transpose(z.vec(b, "$cn.depthwise_conv.weight", C3 * 49)?, C3, 49)
+        dw_b: z.vec(b, "$cn.depthwise_conv.bias", C3)?
+        pw1: z.linear(b, "$cn.pointwise_conv1", true, hid, C3)?
+        pw2: z.linear(b, "$cn.pointwise_conv2", true, C3, hid)?
+        out: permuted(z, b, "encoder_embed.out", d0, C3, FW)?
+    }
+}
+
+/// Đặc trưng (t x 80) -> (t' x d0), t' = (t - 7) / 2.
+priv fn Embed.forward(e: Embed, feats: [f32], t: u64) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let (x0, t0, f0) = conv3(feats, t, 80, 1, e.c0, 1, 1, 1, 0)
+    let (x1, t1, f1) = conv3(x0, t0, f0, 16, e.c1, 2, 2, 0, 0)
+    let (rows, tc, _) = conv3(x1, t1, f1, 64, e.c2, 1, 2, 0, 3)
+    let row: u64 = FW * C3
+    let tb: u64 = 6
+    let z: Vec<f32> = asr.kern.zeros(tc * row)
+    std.tasks.par_for_chunks_mut(mut z, tb * row) { blk, zo =>
+        let i0: u64 = blk * tb
+        let nb: u64 = zo.len() / row
+        let y: Vec<f32> = asr.kern.zeros(nb * row)
+        for i in 0..nb {
+            for f in 0..FW {
+                let at: u64 = i * row + f * C3
+                let _ = std.slice.copy_from(mut y[at..at + C3], e.dw_b)
+                let g0: u64 = if f < 3 { 3 - f } else { 0 }
+                let g1: u64 = std.num.min(7, FW + 3 - f)
+                let cnt: u64 = g1 - g0
+                for dt in 0..7 {
+                    let w0: u64 = (dt * 7 + g0) * C3
+                    let r0: u64 = (i0 + i + dt) * row + (f + g0 - 3) * C3
+                    taps(mut y[at..at + C3], e.dw_w[w0..w0 + cnt * C3], rows[r0..r0 + cnt * C3], cnt)
+                }
+            }
+        }
+        let h: Vec<f32> = asr.kern.zeros(nb * FW * e.pw1.n())
+        e.pw1.apply_into(y, nb * FW, mut h)
+        asr.kern.swash(mut h)
+        e.pw2.apply_into(h, nb * FW, mut zo)
+        asr.kern.add(mut zo, rows[(3 + i0) * row..(3 + i0 + nb) * row])
+    }
+    let out: Vec<f32> = e.out.apply(z, tc)
+    asr.kern.scale(mut out, 0.15)
+    (out, tc)
+}
+
+// ───────────────────────────────────────────────────────────── mã hóa vị trí tương đối
+
+/// (2t - 1) x 128: mỗi hàng là 64 phần thực rồi 64 phần ảo của độ lệch -(t-1)..=(t-1).
+@overflow(wrap)
+priv fn rel_basis(t: u64) -> Vec<f32> {
+    let lo: f64 = std.f64.ln(0.001)
+    let hi: f64 = std.f64.ln(1.001)
+    let fr: [f64; 64] = [0.0; 64]
+    for k in 1..NF {
+        fr[k] = 3.141592653589793 * (std.f64.exp(lo + (hi - lo) * k.to_f64() / 63.0) - 0.001)
+    }
+    let wl: [f64; 64] = [0.0; 64]
+    let wr: [f64; 64] = [0.0; 64]
+    for k in 0..NF {
+        wl[k] = if k == 0 { fr[1] - fr[0] } else { fr[k] - fr[k - 1] }
+        wr[k] = if k == NF - 1 { fr[k] - fr[k - 1] } else { fr[k + 1] - fr[k] }
+    }
+    let n2: u64 = 2 * NF
+    let y: Vec<f32> = asr.kern.zeros((2 * t - 1) * n2)
+    let zero: u64 = t - 1
+    for k in 0..NF { y[zero * n2 + k] = 1.0 }
+    for d in 1..t {
+        let dt: f64 = d.to_f64()
+        let t2: f64 = dt * dt
+        let (p, q) = ((zero + d) * n2, (zero - d) * n2)
+        for k in 0..NF {
+            let isf: f64 = 1.0 / (0.5 * (wl[k] + wr[k]))
+            let (s, c) = std.f64.sin_cos(fr[k] * dt)
+            let (sr, cr) = std.f64.sin_cos((fr[k] - wr[k]) * dt)
+            let (sl, cl) = std.f64.sin_cos((fr[k] + wl[k]) * dt)
+            let re: f32 = (((c - cr) / (wr[k] * t2) + (c - cl) / (wl[k] * t2)) * isf).to_f32()
+            let im: f32 = (((s - sr) / (wr[k] * t2) + (s - sl) / (wl[k] * t2)) * isf).to_f32()
+            y[p + k] = re
+            y[p + NF + k] = im
+            y[q + k] = re
+            y[q + NF + k] = -im
+        }
+    }
+    y
+}
+
+// ───────────────────────────────────────────────────────────── các khối
+
+priv struct Ffn {
+    up: asr.kern.Linear
+    down: asr.kern.Linear
+}
+
+priv fn Ffn.load(z: asr.tzf.Tzf, b: [u8], p: str, dim: u64) -> Ffn needs { std.tasks.Tasks } fails { asr.tzf.BadModel } {
+    let hid: u64 = z.rows("$p.in_proj.weight")?
+    Ffn { up: z.linear(b, "$p.in_proj", true, hid, dim)?, down: z.linear(b, "$p.out_proj", true, dim, hid)? }
+}
+
+priv fn Ffn.forward(f: Ffn, x: [f32], t: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let h: Vec<f32> = f.up.apply(x, t)
+    asr.kern.silu(mut h)
+    f.down.apply(h, t)
+}
+
+priv struct Conv {
+    up: asr.kern.Linear
+    dw: Vec<f32> // kernel x dim
+    wm: Vec<f32>
+    down: asr.kern.Linear
+    dim: u64
+    kernel: u64
+}
+
+priv fn Conv.load(z: asr.tzf.Tzf, b: [u8], p: str, dim: u64, kernel: u64) -> Conv needs { std.tasks.Tasks } fails { asr.tzf.BadModel } {
+    Conv {
+        up: z.linear(b, "$p.in_proj", true, 2 * dim, dim)?
+        dw: asr.kern.transpose(z.vec(b, "$p.depthwise_conv.weight", dim * kernel)?, dim, kernel)
+        wm: z.vec(b, "$p.weighted_mean.weights", dim)?
+        down: z.linear(b, "$p.out_proj", true, dim, dim)?
+        dim
+        kernel
+    }
+}
+
+priv fn Conv.forward(c: Conv, x: [f32], t: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let (d, k) = (c.dim, c.kernel)
+    let xs: Vec<f32> = Vec.with_capacity<f32>(x.len())
+    for v in x { xs.push(v * 3.0) }
+    let xy: Vec<f32> = c.up.apply(xs, t)
+    // tách (giá trị, cổng)
+    let (v, g) = (asr.kern.zeros(t * d), asr.kern.zeros(t * d))
+    for i in 0..t {
+        let _ = std.slice.copy_from(mut v[i * d..(i + 1) * d], xy[2 * i * d..(2 * i + 1) * d])
+        let _ = std.slice.copy_from(mut g[i * d..(i + 1) * d], xy[(2 * i + 1) * d..(2 * i + 2) * d])
+    }
+    asr.kern.sigmoid_all(mut g)
+    // chập theo thời gian (chỉ nhìn về trước) + trung bình tích lũy có trọng số
+    let h: Vec<f32> = asr.kern.zeros(t * d)
+    let sum: Vec<f32> = asr.kern.zeros(d)
+    for i in 0..t {
+        asr.kern.add(mut sum, v[i * d..(i + 1) * d])
+        let j0: u64 = if i < k - 1 { k - 1 - i } else { 0 }
+        let cnt: u64 = k - j0
+        let s: u64 = (i + 1 - cnt) * d
+        taps(mut h[i * d..(i + 1) * d], c.dw[j0 * d..k * d], v[s..s + cnt * d], cnt)
+        mean_gate(mut h[i * d..(i + 1) * d], sum, c.wm, g[i * d..(i + 1) * d], 1.0 / (i + 1).to_f32())
+    }
+    asr.kern.silu(mut h)
+    c.down.apply(h, t)
+}
+
+/// h = (h + sum * inv * wm) * g
+@inline(never)
+@overflow(wrap)
+priv fn mean_gate(mut h: [f32], sum: [f32], wm: [f32], g: [f32], inv: f32) requires sum.len() >= h.len() && wm.len() >= h.len() && g.len() >= h.len() {
+    for c in 0..h.len() {
+        h[c] = (h[c] + sum[c] * inv * wm[c]) * g[c]
+    }
+}
+
+priv struct Attn {
+    norm: RmsNorm
+    qkp: asr.kern.Linear
+    rel: Vec<f32> // (heads * pd) x 128
+    vg: asr.kern.Linear
+    wm: Vec<f32>
+    out: asr.kern.Linear
+    heads: u64
+    qd: u64
+    pd: u64
+    vd: u64
+}
+
+priv fn Attn.load(z: asr.tzf.Tzf, b: [u8], p: str, dim: u64, heads: u64, qd: u64, pd: u64, vd: u64) -> Attn needs { std.tasks.Tasks } fails { asr.tzf.BadModel } {
+    Attn {
+        norm: RmsNorm.load(z, b, "$p.in_norm")?
+        qkp: z.linear(b, "$p.qkp_in_proj", true, heads * (2 * qd + pd), dim)?
+        rel: z.vec(b, "$p.rel_pos.weight", heads * pd * 2 * NF)?
+        vg: z.linear(b, "$p.vg_in_proj", true, 3 * heads * vd, dim)?
+        wm: z.vec(b, "$p.weighted_mean.weights", heads * vd)?
+        out: z.linear(b, "$p.out_proj", true, dim, heads * vd)?
+        heads
+        qd
+        pd
+        vd
+    }
+}
+
+/// row[j] += tổng theo p của w[p] * r[p * lags + at + j]
+@inline(never)
+@overflow(wrap)
+priv fn add_pos(mut row: [f32], w: [f32], r: [f32], lags: u64, at: u64) requires r.len() >= w.len() * lags && at + row.len() <= lags {
+    let n: u64 = row.len()
+    for p in 0..w.len() {
+        let src: [f32] = r[p * lags + at..p * lags + at + n]
+        let x: f32 = w[p]
+        for j in 0..n {
+            row[j] = row[j] + x * src[j]
+        }
+    }
+}
+
+priv fn Attn.forward(a: Attn, x_qkp: Vec<f32>, x_vg: [f32], t: u64, dim: u64, basis: asr.kern.Packed) -> Vec<f32> needs { std.tasks.Tasks } {
+    let (h, qd, pd, vd) = (a.heads, a.qd, a.pd, a.vd)
+    let (qdim, vdim) = (h * qd, h * vd)
+    let kd: u64 = 2 * qdim + h * pd
+    let lags: u64 = 2 * t - 1
+    let xq: Vec<f32> = x_qkp.clone()
+    a.norm.apply(mut xq, dim)
+    let qkp: Vec<f32> = a.qkp.apply(xq, t)
+    let rwb: Vec<f32> = asr.kern.gemm(a.rel, h * pd, basis, [])
+    let vg: Vec<f32> = a.vg.apply(x_vg, t)
+    let (v, gi, go) = (asr.kern.zeros(t * vdim), asr.kern.zeros(t * vdim), asr.kern.zeros(t * vdim))
+    for i in 0..t {
+        let s: u64 = 3 * i * vdim
+        let _ = std.slice.copy_from(mut v[i * vdim..(i + 1) * vdim], vg[s..s + vdim])
+        let _ = std.slice.copy_from(mut gi[i * vdim..(i + 1) * vdim], vg[s + vdim..s + 2 * vdim])
+        let _ = std.slice.copy_from(mut go[i * vdim..(i + 1) * vdim], vg[s + 2 * vdim..s + 3 * vdim])
+    }
+    asr.kern.sigmoid_all(mut gi)
+    asr.kern.sigmoid_all(mut go)
+    mul(mut v, gi)
+    let ks: f32 = 1.0 / std.f32.sqrt(qd.to_f32())
+    let heads: Vec<f32> = asr.kern.zeros(h * t * vd)
+    std.tasks.par_for_chunks_mut(mut heads, t * vd) { hi, o =>
+        let q: Vec<f32> = asr.kern.zeros(t * qd)
+        for i in 0..t {
+            let row: [f32] = qkp[i * kd + hi * qd..i * kd + (hi + 1) * qd]
+            for c in 0..qd { q[i * qd + c] = row[c] * ks }
+        }
+        let kp: asr.kern.Packed = asr.kern.Packed.from_rows(qkp, t, qd, kd, qdim + hi * qd)
+        let sc: Vec<f32> = asr.kern.zeros(t * t)
+        asr.kern.gemm_into(q, t, kp, [], mut sc)
+        let tmp: Vec<f32> = asr.kern.zeros(t)
+        for i in 0..t {
+            let at: u64 = i * kd + 2 * qdim + hi * pd
+            add_pos(mut sc[i * t..(i + 1) * t], qkp[at..at + pd], rwb[hi * pd * lags..(hi + 1) * pd * lags], lags, t - 1 - i)
+            asr.kern.softmax(mut sc[i * t..(i + 1) * t], mut tmp)
+        }
+        let vp: asr.kern.Packed = asr.kern.Packed.from_cols(v, t, vd, vdim, hi * vd)
+        asr.kern.gemm_into(sc, t, vp, [], mut o)
+    }
+    // ghép các đầu, cộng trung bình tích lũy, nhân cổng ra
+    let y: Vec<f32> = asr.kern.zeros(t * vdim)
+    let sum: Vec<f32> = asr.kern.zeros(vdim)
+    for i in 0..t {
+        for hi in 0..h {
+            let s: u64 = (hi * t + i) * vd
+            let _ = std.slice.copy_from(mut y[i * vdim + hi * vd..i * vdim + (hi + 1) * vd], heads[s..s + vd])
+        }
+        asr.kern.add(mut sum, v[i * vdim..(i + 1) * vdim])
+        mean_gate(mut y[i * vdim..(i + 1) * vdim], sum, a.wm, go[i * vdim..(i + 1) * vdim], 1.0 / (i + 1).to_f32())
+    }
+    a.out.apply(y, t)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn mul(mut a: [f32], b: [f32]) requires b.len() >= a.len() {
+    for i in 0..a.len() { a[i] = a[i] * b[i] }
+}
+
+priv struct Tail {
+    conv: Conv
+    ff2: Ffn
+}
+
+priv struct Layer {
+    ff1: Ffn
+    attn: Attn
+    tail: Option<Tail>
+    norm: SeqNorm
+}
+
+priv fn Layer.forward(l: Layer, mut x: Vec<f32>, t: u64, dim: u64, basis: asr.kern.Packed) needs { std.tasks.Tasks } {
+    let orig: Vec<f32> = x.clone()
+    let f1: Vec<f32> = l.ff1.forward(x, t)
+    asr.kern.add(mut x, f1)
+    let sa: Vec<f32> = l.attn.forward(orig, x, t, dim, basis)
+    asr.kern.add(mut x, sa)
+    if l.tail is .Some(tl) {
+        let cv: Vec<f32> = tl.conv.forward(x, t)
+        asr.kern.add(mut x, cv)
+        let f2: Vec<f32> = tl.ff2.forward(x, t)
+        asr.kern.add(mut x, f2)
+    }
+    quarter(mut x, orig)
+    l.norm.apply(mut x, dim)
+    clip(mut x)
+}
+
+/// x = o + 0.25 (x - o)
+@inline(never)
+@overflow(wrap)
+priv fn quarter(mut x: [f32], o: [f32]) requires o.len() >= x.len() {
+    for i in 0..x.len() { x[i] = o[i] + 0.25 * (x[i] - o[i]) }
+}
+
+@inline(never)
+priv fn clip(mut x: [f32]) {
+    for v in mut x { v = std.f32.min(std.f32.max(v, -5.0), 5.0) }
+}
+
+/// y += m x
+@inline(never)
+@overflow(wrap)
+priv fn axpy(mut y: [f32], x: [f32], m: f32) requires x.len() >= y.len() {
+    for i in 0..y.len() { y[i] = y[i] + m * x[i] }
+}
+
+priv struct Stack {
+    ds: u64
+    dim: u64
+    proj: asr.kern.Linear
+    proj_t: asr.kern.Linear
+    input_scale: f32
+    residual: Vec<f32>
+    layers: Vec<Layer>
+}
+
+priv fn Stack.forward(s: Stack, mut full: Vec<f32>, t_pad: u64) needs { std.tasks.Tasks } {
+    let t: u64 = t_pad / s.ds
+    let x: Vec<f32> = s.proj.apply(full, t)
+    let by: Vec<f32> = asr.kern.zeros(t * s.dim)
+    axpy(mut by, x, s.residual[0])
+    asr.kern.scale(mut x, s.input_scale)
+    let basis: asr.kern.Packed = asr.kern.Packed.from_rows(rel_basis(t), 2 * t - 1, 2 * NF, 2 * NF, 0)
+    for i in 0..s.layers.len() {
+        s.layers[i].forward(mut x, t, s.dim, basis)
+        axpy(mut by, x, s.residual[i + 1])
+    }
+    let delta: Vec<f32> = s.proj_t.apply(by, t)
+    asr.kern.add(mut full, delta)
+}
+
+// ───────────────────────────────────────────────────────────── encoder
+
+pub struct Encoder {
+    embed: Embed
+    stacks: Vec<Stack>
+    norm: RmsNorm
+    lang: Vec<f32>
+    d0: u64
+    pub dim: u64
+    ds_max: u64
+    out_ds: u64
+}
+
+pub fn Encoder.load(z: asr.tzf.Tzf, b: [u8]) -> Encoder needs { std.tasks.Tasks } fails { asr.tzf.BadModel } {
+    if z.c("arch")? != 1 { fail asr.tzf.BadModel { why: "chỉ hỗ trợ Zapformer" } }
+    let d0: u64 = z.c("encoder_dim.0")?
+    let out_ds: u64 = z.c("output_downsampling_factor")?
+    let ds_max: u64 = 1
+    let stacks: Vec<Stack> = []
+    for s in 0..z.c("n_stacks")? {
+        let dim: u64 = z.c("encoder_dim.$s")?
+        let ds: u64 = z.c("downsampling_factor.$s")?
+        let nl: u64 = z.c("num_encoder_layers.$s")?
+        let heads: u64 = z.c("num_heads.$s")?
+        let (qd, vd, pd) = (z.c("query_head_dim.$s")?, z.c("value_head_dim.$s")?, z.c("pos_head_dim.$s")?)
+        let kernel: u64 = z.c("cnn_module_kernel.$s")?
+        ds_max = std.num.max(ds_max, ds)
+        let base: str = "encoder.encoders.$s"
+        let full: u64 = d0 * ds
+        let w: Vec<f32> = z.vec(b, "$base.proj.weight", dim * full)?
+        let layers: Vec<Layer> = []
+        for l in 0..nl {
+            let p: str = "$base.layers.$l"
+            let tail: Option<Tail> = if kernel > 0 {
+                .Some(Tail { conv: Conv.load(z, b, "$p.conv_module", dim, kernel)?, ff2: Ffn.load(z, b, "$p.feed_forward2", dim)? })
+            } else {
+                .None
+            }
+            layers.push(Layer {
+                ff1: Ffn.load(z, b, "$p.feed_forward1", dim)?
+                attn: Attn.load(z, b, "$p.self_attn", dim, heads, qd, pd, vd)?
+                tail
+                norm: SeqNorm.load(z, b, "$p.norm")?
+            })
+        }
+        stacks.push(Stack {
+            ds
+            dim
+            proj: asr.kern.Linear { w: .F32(asr.kern.Packed.from_rows(w, dim, full, full, 0)), b: [] }
+            proj_t: asr.kern.Linear { w: .F32(asr.kern.Packed.from_cols(w, dim, full, full, 0)), b: [] }
+            input_scale: z.scalar(b, "$base.input_scale")?
+            residual: z.vec(b, "$base.residual_scales", nl + 1)?
+            layers
+        })
+    }
+    let langs: Vec<f32> = z.vec(b, "lang_embed.weight", z.rows("lang_embed.weight")? * d0)?
+    Encoder {
+        embed: Embed.load(z, b, d0)?
+        stacks
+        norm: RmsNorm.load(z, b, "encoder.out_norm")?
+        lang: langs.slice(0, d0)
+        d0
+        dim: d0 * out_ds
+        ds_max
+        out_ds
+    }
+}
+
+/// Đặc trưng (t x 80) -> (t_ra x dim), t_ra ở 25 khung/giây.
+pub fn Encoder.encode(m: Encoder, feats: [f32], t: u64) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let d0: u64 = m.d0
+    let (e, tc) = m.embed.forward(feats, t)
+    for i in 0..tc { asr.kern.add(mut e[i * d0..(i + 1) * d0], m.lang) }
+    // độn cho chia hết ds_max bằng khung cuối
+    let t_pad: u64 = asr.kern.div_ceil(tc, m.ds_max) * m.ds_max
+    for i in 0..(t_pad - tc) * d0 {
+        let v: f32 = e[(tc - 1) * d0 + i % d0]
+        e.push(v)
+    }
+    for s in m.stacks { s.forward(mut e, t_pad) }
+    let to: u64 = asr.kern.div_ceil(tc, m.out_ds)
+    e.truncate(to * m.dim)
+    m.norm.apply(mut e, m.dim)
+    (e, to)
+}

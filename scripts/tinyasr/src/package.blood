@@ -1,0 +1,7 @@
+Package {
+    name: "asr"
+    version: "1.0.0"
+    entry: "asr.main"
+    toolchain: "0.0.26"
+    caps: [.Fs, .Stdio, .Env, .Process, .Scheduler]
+}

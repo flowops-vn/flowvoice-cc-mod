@@ -856,9 +856,9 @@ async function setupVad($: EngineInterface) {
   await update($, cfgNote, () => (r.exitCode === 0 ? `✓ SAVA sẵn sàng · ${r.stdout.trim().replace(/^ok /, '')}` : `✗ Cài SAVA lỗi: ${r.stderr.trim().split('\n').pop()?.slice(0, 160)}`))
 }
 
-// Tải model TinyASR + build (một lần).
+// Tải model TinyASR (một lần).
 async function setupLocal($: EngineInterface) {
-  await update($, cfgNote, () => '… Đang cài TinyASR tại máy (tải ~35 MB rồi build bằng Rust)')
+  await update($, cfgNote, () => '… Đang cài TinyASR tại máy (tải ~35 MB)')
   const r = await run($, ['local-setup'], 600_000).catch((cause: unknown) => ({ exitCode: 1, stdout: '', stderr: String(cause) }))
   await loadConfig($)
   await update($, cfgNote, () => (r.exitCode === 0 ? `✓ TinyASR tại máy sẵn sàng · ${r.stdout.trim()}` : `✗ Cài TinyASR lỗi: ${r.stderr.trim().split('\n').pop()?.slice(0, 160)}`))

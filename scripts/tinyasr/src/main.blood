@@ -1,0 +1,84 @@
+/// TinyASR tiếng Việt cho FlowVoice: `flowvoice-tinyasr <vi.tzf>` đọc âm thanh f32le 16 kHz mono từ stdin, in chữ
+/// ra stdout. Phần nhận dạng (đặc trưng, Zapformer, beam search TDT) chuyển sang Blood từ tinyasr, giấy phép
+/// GPL-3.0-or-later: https://github.com/dkaraush/tinyasr @ 39021c5372df3d311c9968583c60331e03ab097b
+namespace asr
+
+const SEC: u64 = 16_000
+
+pub struct Model {
+    enc: asr.zap.Encoder
+    dec: asr.dec.Decoder
+    fb: asr.fbank.Fbank
+}
+
+pub fn Model.load(b: [u8]) -> Model needs { std.tasks.Tasks } fails { asr.tzf.BadModel } {
+    let z: asr.tzf.Tzf = asr.tzf.Tzf.parse(b)?
+    let enc: asr.zap.Encoder = asr.zap.Encoder.load(z, b)?
+    let dim: u64 = enc.dim
+    Model { enc, dec: asr.dec.Decoder.load(move z, b, dim)?, fb: asr.fbank.Fbank.new() }
+}
+
+/// Chữ của một đoạn (tối đa ~24 giây).
+pub fn Model.text(m: Model, pcm: [f32]) -> str needs { std.tasks.Tasks } {
+    let n: u64 = asr.fbank.num_frames(pcm.len())
+    if n < 20 { return "" }
+    let feats: Vec<f32> = m.fb.frames(pcm, n)
+    let (e, t) = m.enc.encode(feats, n)
+    m.dec.text(e, t)
+}
+
+/// Bài dài: cắt ở chỗ êm nhất (0,2 giây) trong khoảng 14–23 giây.
+priv fn cut(x: [f32]) -> u64 {
+    if x.len() <= 23 * SEC { return x.len() }
+    let best: u64 = 14 * SEC
+    let low: f32 = asr.kern.sum_sq(x[best..best + 3200])
+    let i: u64 = best + 800
+    while i < 23 * SEC - 3200 {
+        let e: f32 = asr.kern.sum_sq(x[i..i + 3200])
+        if e < low {
+            low = e
+            best = i
+        }
+        i += 800
+    }
+    best + 1600
+}
+
+/// Âm thanh thô -> chữ.
+priv fn Model.read(m: Model, b: [u8]) -> str needs { std.tasks.Tasks } {
+    let pcm: Vec<f32> = Vec.with_capacity<f32>(b.len() / 4)
+    for i in 0..b.len() / 4 { pcm.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    let at: u64 = 0
+    let out: str = ""
+    while at < pcm.len() {
+        let n: u64 = cut(pcm.view_of()[at..])
+        let t: str = m.text(pcm.view_of()[at..at + n])
+        if out.len() > 0 && t.len() > 0 { out.push(" ") }
+        out.push(t)
+        at += n
+    }
+    out
+}
+
+priv fn run(path: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, asr.tzf.BadModel } {
+    let map: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { let _ = (try std.ReadMap.close(move map)).ok() }
+    let m: Model = Model.load(map.view_of())?
+    let pcm: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(1_073_741_824)?
+    std.sys.Stdio.write_out("${m.read(pcm)}\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = std.os.args()
+    let why: str = if args.len() != 1 { "cách dùng: flowvoice-tinyasr <vi.tzf> < âm-thanh.f32le" } else { try {
+        provide { std.tasks.PoolTasks } { run(args[0])? }
+        ""
+    } catch {
+        asr.tzf.BadModel { why } => "vi.tzf: $why"
+        std.sys.IoError { path, kind } => "không đọc được $path ($kind)"
+    } }
+    if why.len() > 0 {
+        std.sys.Stdio.eprintln(why)
+        std.sys.Process.exit(1)
+    }
+}

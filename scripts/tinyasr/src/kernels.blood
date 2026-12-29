@@ -1,0 +1,595 @@
+/// Nhân ma trận và hàm số học của TinyASR (chuyển từ kernels.rs của tinyasr, GPL-3.0-or-later).
+namespace asr.kern
+
+/// Dưới mức này (số phép nhân-cộng) thì một luồng làm luôn: chia việc tốn hơn.
+const MIN_WORK: u64 = 524_288
+/// Mỗi nhóm trọng số nguyên có một hệ số tỉ lệ.
+pub const GROUP: u64 = 64
+
+pub fn div_ceil(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+pub fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0f32) }
+
+// ───────────────────────────────────────────────────────────── ma trận f32
+
+/// Ma trận phải (n đầu ra x k đầu vào), gói thành dải 16 đầu ra, k trước.
+pub struct Packed {
+    pub n: u64
+    pub k: u64
+    data: Vec<f32>
+}
+
+/// Từ `b` theo kiểu Linear của PyTorch: hàng j (cách nhau `stride`, bắt đầu ở cột `col0`) là trọng số của đầu ra j.
+@overflow(wrap)
+pub fn Packed.from_rows(b: [f32], n: u64, k: u64, stride: u64, col0: u64) -> Packed {
+    let data: Vec<f32> = zeros(div_ceil(n, 16) * k * 16)
+    let d: [f32] = data.view_of_mut()
+    for j in 0..n {
+        let row: [f32] = b[j * stride + col0..j * stride + col0 + k]
+        let at: u64 = (j / 16) * k * 16 + j % 16
+        for v in row {
+            d[at] = v
+            at += 16
+        }
+    }
+    Packed { n, k, data }
+}
+
+/// Từ `b` (k hàng, mỗi hàng n đầu ra, cách nhau `stride`, bắt đầu ở cột `col0`).
+@overflow(wrap)
+pub fn Packed.from_cols(b: [f32], k: u64, n: u64, stride: u64, col0: u64) -> Packed {
+    let data: Vec<f32> = zeros(div_ceil(n, 16) * k * 16)
+    let d: [f32] = data.view_of_mut()
+    for p in 0..k {
+        let row: [f32] = b[p * stride + col0..p * stride + col0 + n]
+        let j: u64 = 0
+        while j < n {
+            let w: u64 = std.num.min(16, n - j)
+            let at: u64 = ((j / 16) * k + p) * 16
+            let _ = std.slice.copy_from(mut d[at..at + w], row[j..j + w])
+            j += 16
+        }
+    }
+    Packed { n, k, data }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ker4(a: [f32], k: u64, p: [f32], mut t: [f32]) requires a.len() >= 4 * k && p.len() >= 16 * k && t.len() >= 64 {
+    let (r0, r1, r2, r3) = (a[0..k], a[k..2 * k], a[2 * k..3 * k], a[3 * k..4 * k])
+    let z: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    let (a0, a1, b0, b1, c0, c1, d0, d1) = (z, z, z, z, z, z, z, z)
+    for i in 0..k {
+        let u: simd<f32, 8> = std.simd.f32x8.load_slice(p, i * 16)
+        let v: simd<f32, 8> = std.simd.f32x8.load_slice(p, i * 16 + 8)
+        let x: simd<f32, 8> = std.simd.f32x8.splat(r0[i])
+        a0 = std.simd.f32x8.fma(x, u, a0)
+        a1 = std.simd.f32x8.fma(x, v, a1)
+        x = std.simd.f32x8.splat(r1[i])
+        b0 = std.simd.f32x8.fma(x, u, b0)
+        b1 = std.simd.f32x8.fma(x, v, b1)
+        x = std.simd.f32x8.splat(r2[i])
+        c0 = std.simd.f32x8.fma(x, u, c0)
+        c1 = std.simd.f32x8.fma(x, v, c1)
+        x = std.simd.f32x8.splat(r3[i])
+        d0 = std.simd.f32x8.fma(x, u, d0)
+        d1 = std.simd.f32x8.fma(x, v, d1)
+    }
+    std.simd.f32x8.store_slice(a0, mut t, 0)
+    std.simd.f32x8.store_slice(a1, mut t, 8)
+    std.simd.f32x8.store_slice(b0, mut t, 16)
+    std.simd.f32x8.store_slice(b1, mut t, 24)
+    std.simd.f32x8.store_slice(c0, mut t, 32)
+    std.simd.f32x8.store_slice(c1, mut t, 40)
+    std.simd.f32x8.store_slice(d0, mut t, 48)
+    std.simd.f32x8.store_slice(d1, mut t, 56)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ker1(a: [f32], k: u64, p: [f32], mut t: [f32]) requires a.len() >= k && p.len() >= 16 * k && t.len() >= 16 {
+    let a0: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    let a1: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    for i in 0..k {
+        let x: simd<f32, 8> = std.simd.f32x8.splat(a[i])
+        a0 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(p, i * 16), a0)
+        a1 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(p, i * 16 + 8), a1)
+    }
+    std.simd.f32x8.store_slice(a0, mut t, 0)
+    std.simd.f32x8.store_slice(a1, mut t, 8)
+}
+
+/// out = t + bias (bias rỗng: không cộng).
+@inline(always)
+@overflow(wrap)
+priv fn put(mut out: [f32], t: [f32], bias: [f32]) {
+    if bias.len() == 0 {
+        let _ = std.slice.copy_from(mut out, t)
+    } else {
+        for i in 0..out.len() {
+            out[i] = t[i] + bias[i]
+        }
+    }
+}
+
+/// out (m x n) = a (m x k) * B^T + bias, một luồng.
+@overflow(wrap)
+pub fn gemm_into(a: [f32], m: u64, b: Packed, bias: [f32], mut out: [f32]) {
+    let (n, k) = (b.n, b.k)
+    let np: u64 = div_ceil(n, 16)
+    let tmp: [f32; 64] = [0.0; 64]
+    let i0: u64 = 0
+    while i0 < m {
+        let i1: u64 = std.num.min(i0 + 64, m)
+        for jp in 0..np {
+            let panel: [f32] = b.data[jp * k * 16..(jp + 1) * k * 16]
+            let j0: u64 = jp * 16
+            let cols: u64 = std.num.min(16, n - j0)
+            let bs: [f32] = if bias.len() == 0 { bias } else { bias[j0..j0 + cols] }
+            let i: u64 = i0
+            while i < i1 {
+                let r: u64 = if i1 - i >= 4 { 4 } else { 1 }
+                if r == 4 {
+                    ker4(a[i * k..(i + 4) * k], k, panel, mut tmp)
+                } else {
+                    ker1(a[i * k..(i + 1) * k], k, panel, mut tmp)
+                }
+                for q in 0..r {
+                    let at: u64 = (i + q) * n + j0
+                    put(mut out[at..at + cols], tmp[q * 16..q * 16 + cols], bs)
+                }
+                i += r
+            }
+        }
+        i0 = i1
+    }
+}
+
+/// Số hàng mỗi phần việc: khoảng 4 phần cho mỗi luồng, bội của 8.
+pub fn block_rows(rows: u64) -> u64 needs { std.tasks.Tasks } {
+    let t: u64 = std.tasks.Tasks.width()
+    std.num.clamp(div_ceil(div_ceil(rows, 4 * t), 8) * 8, 8, 64)
+}
+
+pub fn gemm(a: [f32], m: u64, b: Packed, bias: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let (n, k) = (b.n, b.k)
+    let out: Vec<f32> = zeros(m * n)
+    if m * n * k < MIN_WORK || m <= 8 {
+        gemm_into(a, m, b, bias, mut out)
+    } else {
+        let mb: u64 = block_rows(m)
+        std.tasks.par_for_chunks_mut(mut out, mb * n) { blk, o =>
+            let i0: u64 = blk * mb
+            let rows: u64 = o.len() / n
+            gemm_into(a[i0 * k..(i0 + rows) * k], rows, b, bias, mut o)
+        }
+    }
+    out
+}
+
+// ───────────────────────────────────────────────────────────── trọng số nguyên
+
+/// Trọng số int4 hoặc int8, mỗi nhóm 64 có một hệ số. Dải 8 đầu ra; mỗi 4 k là 32 byte (đầu ra o ở byte o * 4),
+/// int4: byte giữ k..k+4 ở nửa thấp và k+4..k+8 ở nửa cao, bù hai.
+pub struct Quant {
+    pub n: u64
+    pub k: u64
+    int4: bool
+    w: Vec<u8>
+    s: Vec<f32>
+}
+
+/// `raw`: mã như trong file (int8, hoặc int4 cộng 8, nửa thấp trước); `sraw`: hệ số f16 theo (hàng, nhóm).
+@overflow(wrap)
+pub fn Quant.from_file(raw: [u8], sraw: [u8], n: u64, k: u64, int4: bool) -> Quant needs { std.tasks.Tasks } {
+    let np: u64 = div_ceil(n, 8)
+    let ng: u64 = k / GROUP
+    let pb: u64 = if int4 { k * 4 } else { k * 8 }
+    let w: Vec<u8> = Vec.filled(np * pb, 0u8)
+    let s: Vec<f32> = zeros(np * ng * 8)
+    std.tasks.par_for_chunks_mut(mut w, pb * 8) { blk, o =>
+        let j0: u64 = blk * 64
+        let j1: u64 = std.num.min(j0 + 64, n)
+        for j in j0..j1 {
+            let at: u64 = ((j - j0) / 8) * pb + (j % 8) * 4
+            if int4 {
+                pack4(raw[j * k / 2..(j + 1) * k / 2], mut o, at)
+            } else {
+                pack8(raw[j * k..(j + 1) * k], mut o, at)
+            }
+        }
+    }
+    let f: f32 = if int4 { 0.0625 } else { 1.0 }
+    for j in 0..n {
+        for c in 0..ng {
+            let v: f32 = std.f16.from_bits(std.bytes.load_u16_le(sraw, (j * ng + c) * 2)).to_f32()
+            s[((j / 8) * ng + c) * 8 + j % 8] = v * f
+        }
+    }
+    Quant { n, k, int4, w, s }
+}
+
+@overflow(wrap)
+priv fn pack4(row: [u8], mut o: [u8], at: u64) {
+    let steps: u64 = row.len() / 4
+    let d: u64 = at
+    for i in 0..steps {
+        let (b0, b1, b2, b3) = (row[i * 4], row[i * 4 + 1], row[i * 4 + 2], row[i * 4 + 3])
+        o[d] = ((b0 & 15) | (b2 << 4)) ^ 0x88
+        o[d + 1] = ((b0 >> 4) | (b2 & 0xf0)) ^ 0x88
+        o[d + 2] = ((b1 & 15) | (b3 << 4)) ^ 0x88
+        o[d + 3] = ((b1 >> 4) | (b3 & 0xf0)) ^ 0x88
+        d += 32
+    }
+}
+
+@overflow(wrap)
+priv fn pack8(row: [u8], mut o: [u8], at: u64) {
+    let steps: u64 = row.len() / 4
+    let d: u64 = at
+    for i in 0..steps {
+        for l in 0..4 {
+            o[d + l] = row[i * 4 + l]
+        }
+        d += 32
+    }
+}
+
+@inline(always)
+priv fn absmax(x: [f32]) -> f32 requires x.len() == 64 {
+    let m0: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    let m1: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    for i in 0..4 {
+        m0 = std.simd.f32x8.max(m0, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, i * 16)))
+        m1 = std.simd.f32x8.max(m1, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, i * 16 + 8)))
+    }
+    std.simd.f32x8.reduce_max(std.simd.f32x8.max(m0, m1))
+}
+
+/// Tối đa 8 hàng -> int8 theo từng nhóm; mỗi cụm 4 k của một hàng được lặp 4 lần (16 byte) để `sdot` đọc thẳng,
+/// 8 hàng nằm cạnh nhau trong mỗi cụm.
+@inline(never)
+@overflow(wrap)
+priv fn pack_act(a: [f32], rows: u64, k: u64, mut q: [u8], mut sa: [f32]) {
+    let ng: u64 = k / GROUP
+    let buf: [u8; 64] = [0; 64]
+    for r in 0..rows {
+        for c in 0..ng {
+            let x: [f32] = a[r * k + c * 64..r * k + c * 64 + 64]
+            let max: f32 = absmax(x)
+            let inv: f32 = if max > 0.0 { 127.0 / max } else { 0.0 }
+            for i in 0..64 {
+                let v: f32 = x[i] * inv
+                buf[i] = (v + std.f32.copysign(0.5, v)).to_i8().to_u8()
+            }
+            sa[c * 8 + r] = max / 127.0
+            let at: u64 = c * 2048 + r * 16
+            for j in 0..16 {
+                std.simd.u32x4.store(std.simd.u32x4.splat(std.bytes.load_u32_le(buf, j * 4)), mut q, at + j * 128)
+            }
+        }
+    }
+}
+
+/// Một hàng, 8 k: cộng vào 8 đầu ra (a: 0..4, b: 4..8).
+@inline(always)
+@overflow(wrap)
+priv fn step(
+    mut a: simd<i32, 4>, mut b: simd<i32, 4>,
+    l0: simd<i8, 16>, l1: simd<i8, 16>, h0: simd<i8, 16>, h1: simd<i8, 16>,
+    q: [u8], at: u64,
+) {
+    let x: simd<i8, 16> = std.simd.i8x16.load(q, at)
+    let y: simd<i8, 16> = std.simd.i8x16.load(q, at + 128)
+    a = std.simd.i8x16.sdot(std.simd.i8x16.sdot(a, l0, x), h0, y)
+    b = std.simd.i8x16.sdot(std.simd.i8x16.sdot(b, l1, x), h1, y)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn flush(a: simd<i32, 4>, b: simd<i32, 4>, s0: simd<f32, 4>, s1: simd<f32, 4>, x: f32, mut t: [f32], at: u64) {
+    let v: simd<f32, 4> = std.simd.f32x4.splat(x)
+    let u0: simd<f32, 4> = std.simd.f32x4.load_slice(t, at)
+    let u1: simd<f32, 4> = std.simd.f32x4.load_slice(t, at + 4)
+    std.simd.f32x4.store_slice(std.simd.f32x4.fma(std.simd.i32x4.to_f32(a), s0 * v, u0), mut t, at)
+    std.simd.f32x4.store_slice(std.simd.f32x4.fma(std.simd.i32x4.to_f32(b), s1 * v, u1), mut t, at + 4)
+}
+
+/// 8 hàng x 8 đầu ra -> t (8 x 8).
+@inline(always)
+@overflow(wrap)
+priv fn tile(q: [u8], sa: [f32], w: [u8], sw: [f32], ng: u64, int4: bool, mut t: [f32]) {
+    let four: simd<i8, 16> = std.simd.i8x16.splat(4)
+    let mask: simd<i8, 16> = std.simd.i8x16.splat(-16)
+    let z: simd<i32, 4> = std.simd.i32x4.splat(0)
+    std.slice.fill(mut t, 0.0)
+    let wb: u64 = if int4 { 256 } else { 512 }
+    for c in 0..ng {
+        let (a0, a1, b0, b1, c0, c1, d0, d1) = (z, z, z, z, z, z, z, z)
+        let (e0, e1, f0, f1, g0, g1, h0, h1) = (z, z, z, z, z, z, z, z)
+        let qc: [u8] = q[c * 2048..c * 2048 + 2048]
+        let wc: [u8] = w[c * wb..c * wb + wb]
+        for st in 0..8 {
+            let l0: simd<i8, 16> = z8()
+            let l1: simd<i8, 16> = z8()
+            let u0: simd<i8, 16> = z8()
+            let u1: simd<i8, 16> = z8()
+            if int4 {
+                let v0: simd<i8, 16> = std.simd.i8x16.load(wc, st * 32)
+                let v1: simd<i8, 16> = std.simd.i8x16.load(wc, st * 32 + 16)
+                l0 = v0 << four
+                l1 = v1 << four
+                u0 = v0 & mask
+                u1 = v1 & mask
+            } else {
+                l0 = std.simd.i8x16.load(wc, st * 64)
+                l1 = std.simd.i8x16.load(wc, st * 64 + 16)
+                u0 = std.simd.i8x16.load(wc, st * 64 + 32)
+                u1 = std.simd.i8x16.load(wc, st * 64 + 48)
+            }
+            let at: u64 = st * 256
+            step(mut a0, mut a1, l0, l1, u0, u1, qc, at)
+            step(mut b0, mut b1, l0, l1, u0, u1, qc, at + 16)
+            step(mut c0, mut c1, l0, l1, u0, u1, qc, at + 32)
+            step(mut d0, mut d1, l0, l1, u0, u1, qc, at + 48)
+            step(mut e0, mut e1, l0, l1, u0, u1, qc, at + 64)
+            step(mut f0, mut f1, l0, l1, u0, u1, qc, at + 80)
+            step(mut g0, mut g1, l0, l1, u0, u1, qc, at + 96)
+            step(mut h0, mut h1, l0, l1, u0, u1, qc, at + 112)
+        }
+        let s0: simd<f32, 4> = std.simd.f32x4.load_slice(sw, c * 8)
+        let s1: simd<f32, 4> = std.simd.f32x4.load_slice(sw, c * 8 + 4)
+        let x: [f32] = sa[c * 8..c * 8 + 8]
+        flush(a0, a1, s0, s1, x[0], mut t, 0)
+        flush(b0, b1, s0, s1, x[1], mut t, 8)
+        flush(c0, c1, s0, s1, x[2], mut t, 16)
+        flush(d0, d1, s0, s1, x[3], mut t, 24)
+        flush(e0, e1, s0, s1, x[4], mut t, 32)
+        flush(f0, f1, s0, s1, x[5], mut t, 40)
+        flush(g0, g1, s0, s1, x[6], mut t, 48)
+        flush(h0, h1, s0, s1, x[7], mut t, 56)
+    }
+}
+
+@inline(always)
+priv fn z8() -> simd<i8, 16> { std.simd.i8x16.splat(0) }
+
+@inline(never)
+priv fn tile4(q: [u8], sa: [f32], w: [u8], sw: [f32], ng: u64, mut t: [f32]) requires q.len() >= ng * 2048 && sa.len() >= ng * 8 && w.len() >= ng * 256 && sw.len() >= ng * 8 && t.len() >= 64 {
+    tile(q, sa, w, sw, ng, true, mut t)
+}
+
+@inline(never)
+priv fn tile8(q: [u8], sa: [f32], w: [u8], sw: [f32], ng: u64, mut t: [f32]) requires q.len() >= ng * 2048 && sa.len() >= ng * 8 && w.len() >= ng * 512 && sw.len() >= ng * 8 && t.len() >= 64 {
+    tile(q, sa, w, sw, ng, false, mut t)
+}
+
+/// out (m x n) = a (m x k) * W^T + bias, một luồng.
+@overflow(wrap)
+priv fn qgemm_into(a: [f32], m: u64, b: Quant, bias: [f32], mut out: [f32]) {
+    let (n, k) = (b.n, b.k)
+    let (np, ng) = (div_ceil(n, 8), k / GROUP)
+    let pb: u64 = if b.int4 { k * 4 } else { k * 8 }
+    let q: Vec<u8> = Vec.filled(k * 32, 0u8)
+    let sa: Vec<f32> = zeros(ng * 8)
+    let t: [f32; 64] = [0.0; 64]
+    let i: u64 = 0
+    while i < m {
+        let rows: u64 = std.num.min(8, m - i)
+        pack_act(a[i * k..(i + rows) * k], rows, k, mut q, mut sa)
+        for jp in 0..np {
+            let w: [u8] = b.w[jp * pb..(jp + 1) * pb]
+            let sw: [f32] = b.s[jp * ng * 8..(jp + 1) * ng * 8]
+            if b.int4 {
+                tile4(q, sa, w, sw, ng, mut t)
+            } else {
+                tile8(q, sa, w, sw, ng, mut t)
+            }
+            let j0: u64 = jp * 8
+            let cols: u64 = std.num.min(8, n - j0)
+            let bs: [f32] = if bias.len() == 0 { bias } else { bias[j0..j0 + cols] }
+            for r in 0..rows {
+                let at: u64 = (i + r) * n + j0
+                put(mut out[at..at + cols], t[r * 8..r * 8 + cols], bs)
+            }
+        }
+        i += rows
+    }
+}
+
+priv fn qgemm(a: [f32], m: u64, b: Quant, bias: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let (n, k) = (b.n, b.k)
+    let out: Vec<f32> = zeros(m * n)
+    if m * n * k < MIN_WORK || m <= 8 {
+        qgemm_into(a, m, b, bias, mut out)
+    } else {
+        let mb: u64 = block_rows(m)
+        std.tasks.par_for_chunks_mut(mut out, mb * n) { blk, o =>
+            let i0: u64 = blk * mb
+            let rows: u64 = o.len() / n
+            qgemm_into(a[i0 * k..(i0 + rows) * k], rows, b, bias, mut o)
+        }
+    }
+    out
+}
+
+// ───────────────────────────────────────────────────────────── lớp tuyến tính
+
+pub enum Weight {
+    F32(Packed)
+    Int(Quant)
+}
+
+/// y = x W^T + b (b rỗng: không có).
+pub struct Linear {
+    pub w: Weight
+    pub b: Vec<f32>
+}
+
+pub fn Linear.n(l: Linear) -> u64 {
+    match l.w {
+        .F32(p) => p.n
+        .Int(q) => q.n
+    }
+}
+
+pub fn Linear.apply(l: Linear, x: [f32], m: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    match l.w {
+        .F32(p) => gemm(x, m, p, l.b)
+        .Int(q) => qgemm(x, m, q, l.b)
+    }
+}
+
+/// Một luồng, cho việc đã chia phần ở ngoài (chỉ trọng số f32).
+pub fn Linear.apply_into(l: Linear, x: [f32], m: u64, mut out: [f32]) {
+    match l.w {
+        .F32(p) => gemm_into(x, m, p, l.b, mut out)
+        .Int(q) => qgemm_into(x, m, q, l.b, mut out)
+    }
+}
+
+// ───────────────────────────────────────────────────────────── hàm số học
+
+/// e^x qua 2^x = 2^i * 2^f, đa thức bậc 5; không rẽ nhánh để vòng lặp được vector hóa.
+@inline(always)
+@overflow(wrap)
+pub fn exp(x: f32) -> f32 {
+    let t: f32 = std.f32.min(std.f32.max(x * 1.442695, -126.0), 126.0)
+    let i: f32 = std.f32.floor(t)
+    let f: f32 = t - i
+    let p: f32 = std.f32.fma(f, 0.001333355, 0.009618129)
+    p = std.f32.fma(p, f, 0.05550411)
+    p = std.f32.fma(p, f, 0.2402265)
+    p = std.f32.fma(p, f, 0.6931472)
+    p = std.f32.fma(p, f, 1.0)
+    std.f32.from_bits(((i + 127.0 + 8388608.0).to_bits() - 0x4b000000) << 23) * p
+}
+
+/// ln x (x > 0): x = m 2^e, ln m = 2 atanh((m - 1) / (m + 1)).
+@inline(always)
+@overflow(wrap)
+pub fn ln(x: f32) -> f32 {
+    let b: u32 = x.to_bits()
+    let e: i32 = (b - 0x3f3504f3).to_i32() >> 23
+    let m: f32 = std.f32.from_bits(b - (e.to_u32() << 23))
+    let s: f32 = (m - 1.0) / (m + 1.0)
+    let z: f32 = s * s
+    let p: f32 = 2.0 + z * (0.6666667 + z * (0.4 + z * (0.2857143 + z * (0.2222222 + z * 0.1818182))))
+    e.to_f32() * 0.6931472 + s * p
+}
+
+@inline(always)
+pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + exp(-x)) }
+
+@inline(always)
+pub fn tanh(x: f32) -> f32 { 1.0 - 2.0 / (exp(2.0 * x) + 1.0) }
+
+@inline(never)
+pub fn sigmoid_all(mut x: [f32]) {
+    for v in mut x {
+        v = sigmoid(v)
+    }
+}
+
+@inline(never)
+pub fn silu(mut x: [f32]) {
+    for v in mut x {
+        v = v * sigmoid(v)
+    }
+}
+
+/// Swash(x) = 0.25 softplus(4x - 1) - 0.08x - 0.0783…
+@inline(never)
+pub fn swash(mut x: [f32]) {
+    for v in mut x {
+        let u: f32 = 4.0 * v - 1.0
+        v = 0.25 * (std.f32.max(u, 0.0) + ln(1.0 + exp(-std.f32.abs(u)))) - 0.08 * v - 0.07831542
+    }
+}
+
+@inline(never)
+pub fn scale(mut x: [f32], m: f32) {
+    for v in mut x {
+        v = v * m
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn add(mut a: [f32], b: [f32]) requires b.len() >= a.len() {
+    for i in 0..a.len() {
+        a[i] = a[i] + b[i]
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn sum_sq(x: [f32]) -> f32 {
+    let a: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    let b: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    let n: u64 = x.len() / 16
+    for i in 0..n {
+        let u: simd<f32, 8> = std.simd.f32x8.load_slice(x, i * 16)
+        let v: simd<f32, 8> = std.simd.f32x8.load_slice(x, i * 16 + 8)
+        a = std.simd.f32x8.fma(u, u, a)
+        b = std.simd.f32x8.fma(v, v, b)
+    }
+    let s: f32 = std.simd.f32x8.reduce_add(a + b)
+    for i in n * 16..x.len() {
+        s += x[i] * x[i]
+    }
+    s
+}
+
+pub fn max_of(x: [f32]) -> f32 {
+    let m: f32 = -3.4e38
+    for v in x {
+        m = std.f32.max(m, v)
+    }
+    m
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn exp_shift(x: [f32], m: f32, mut out: [f32]) requires out.len() >= x.len() {
+    for i in 0..x.len() {
+        out[i] = exp(x[i] - m)
+    }
+}
+
+pub fn softmax(mut x: [f32], mut tmp: [f32]) {
+    let n: u64 = x.len()
+    exp_shift(x, max_of(x), mut tmp)
+    let s: f32 = 0.0
+    for v in tmp[0..n] {
+        s += v
+    }
+    let inv: f32 = 1.0 / s
+    for i in 0..n {
+        x[i] = tmp[i] * inv
+    }
+}
+
+/// x -> x - ln(tổng e^x)
+pub fn log_softmax(mut x: [f32], mut tmp: [f32]) {
+    let m: f32 = max_of(x)
+    exp_shift(x, m, mut tmp)
+    let s: f32 = 0.0
+    for v in tmp[0..x.len()] {
+        s += v
+    }
+    let lse: f32 = m + std.f32.ln(s)
+    for v in mut x {
+        v = v - lse
+    }
+}
+
+pub fn transpose(x: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    let y: Vec<f32> = zeros(rows * cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            y[c * rows + r] = x[r * cols + c]
+        }
+    }
+    y
+}

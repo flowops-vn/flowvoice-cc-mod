@@ -1,0 +1,166 @@
+/// Đọc file model `.tzf` (TZF7) của TinyASR.
+namespace asr.tzf
+
+pub struct BadModel { pub why: str }
+
+@derive(Copy, Eq)
+priv enum Kind {
+    F32
+    Int4
+    Int8
+}
+
+priv struct Entry {
+    dims: Vec<u64>
+    kind: Kind
+    group: u64
+    off: u64
+    len: u64
+    scale_off: u64
+    scale_len: u64
+}
+
+pub struct Tzf {
+    cfg: Map<str, i32>
+    index: Map<str, u64>
+    entries: Vec<Entry>
+    pub pieces: Vec<str>
+}
+
+priv fn r32(mut r: std.bytes.Reader) -> u64 fails { BadModel } {
+    if r.u32_le() is .Some(v) { v.to_u64() } else { fail BadModel { why: "file bị cắt ngang" } }
+}
+
+priv fn r8(mut r: std.bytes.Reader) -> u64 fails { BadModel } {
+    if r.u8() is .Some(v) { v.to_u64() } else { fail BadModel { why: "file bị cắt ngang" } }
+}
+
+priv fn rstr(mut r: std.bytes.Reader) -> str fails { BadModel } {
+    let n: u64 = if r.u16_le() is .Some(v) { v.to_u64() } else { fail BadModel { why: "file bị cắt ngang" } }
+    if r.take(n) is .Some(b) { std.text.from_utf8_lossy(b) } else { fail BadModel { why: "file bị cắt ngang" } }
+}
+
+/// Bỏ qua `n` byte, trả về vị trí của chúng (căn 4 byte).
+priv fn block(mut r: std.bytes.Reader, n: u64) -> u64 fails { BadModel } {
+    let at: u64 = (r.pos() + 3) / 4 * 4
+    if r.seek(at + n) is .None { fail BadModel { why: "file bị cắt ngang" } }
+    at
+}
+
+pub fn Tzf.parse(b: [u8]) -> Tzf fails { BadModel } {
+    if b.len() < 4 || !b[0..4].eq(b"TZF7") { fail BadModel { why: "không phải file .tzf" } }
+    let r: std.bytes.Reader = std.bytes.Reader.new(b)
+    let _ = r.skip(4)
+    let cfg: Map<str, i32> = Map.new()
+    for _ in 0..r32(mut r)? {
+        let k: str = rstr(mut r)?
+        let v: i32 = r32(mut r)?.to_i32()
+        cfg.insert(move k, v)
+    }
+    for _ in 0..r32(mut r)? {
+        let _ = rstr(mut r)?
+        let _ = rstr(mut r)?
+    }
+    let index: Map<str, u64> = Map.new()
+    let entries: Vec<Entry> = []
+    for i in 0..r32(mut r)? {
+        let name: str = rstr(mut r)?
+        let integer: bool = r8(mut r)? == 1
+        let dims: Vec<u64> = []
+        let n: u64 = 1
+        for _ in 0..r8(mut r)? {
+            let d: u64 = r32(mut r)?
+            n *= d
+            dims.push(d)
+        }
+        if integer {
+            let bits: u64 = r8(mut r)?
+            let group: u64 = r32(mut r)?
+            let st: u64 = r8(mut r)?
+            if (bits != 4 && bits != 8) || st != 1 || group == 0 || n == 0 || (n / dims[0]) % group != 0 {
+                fail BadModel { why: "kiểu số nguyên không hỗ trợ: $name" }
+            }
+            let len: u64 = if bits == 4 { n / 2 } else { n }
+            let off: u64 = block(mut r, len)?
+            let scale_len: u64 = n / group * 2
+            let scale_off: u64 = block(mut r, scale_len)?
+            let kind: Kind = if bits == 4 { .Int4 } else { .Int8 }
+            entries.push(Entry { dims, kind, group, off, len, scale_off, scale_len })
+        } else {
+            let off: u64 = block(mut r, n * 4)?
+            entries.push(Entry { dims, kind: .F32, group: 0, off, len: n * 4, scale_off: 0, scale_len: 0 })
+        }
+        index.insert(move name, i)
+    }
+    let pieces: Vec<str> = []
+    for _ in 0..r32(mut r)? {
+        pieces.push(rstr(mut r)?)
+    }
+    Tzf { cfg, index, entries, pieces }
+}
+
+pub fn Tzf.c(t: Tzf, k: str) -> u64 fails { BadModel } {
+    if t.cfg.get_view(k) is .Some(v) { v.to_u64() } else { fail BadModel { why: "thiếu cấu hình $k" } }
+}
+
+priv fn find(t: Tzf, k: str) -> u64 fails { BadModel } {
+    if t.index.get_view(k) is .Some(v) { v } else { fail BadModel { why: "thiếu tensor $k" } }
+}
+
+/// Số hàng (chiều đầu) của tensor `k`.
+pub fn Tzf.rows(t: Tzf, k: str) -> u64 fails { BadModel } { t.entries[find(t, k)?].dims[0] }
+
+/// Tensor `k` dạng f32, đúng `n` giá trị (số nguyên thì nhân hệ số ra f32).
+pub fn Tzf.vec(t: Tzf, b: [u8], k: str, n: u64) -> Vec<f32> fails { BadModel } {
+    let e: view Entry = t.entries[find(t, k)?]
+    let count: u64 = match e.kind {
+        .F32 => e.len / 4
+        .Int4 => e.len * 2
+        .Int8 => e.len
+    }
+    if count != n { fail BadModel { why: "sai kích thước tensor $k" } }
+    let raw: [u8] = b[e.off..e.off + e.len]
+    let out: Vec<f32> = asr.kern.zeros(n)
+    match e.kind {
+        .F32 => floats(raw, mut out)
+        _ => {
+            let sc: [u8] = b[e.scale_off..e.scale_off + e.scale_len]
+            for i in 0..n {
+                let s: f32 = std.f16.from_bits(std.bytes.load_u16_le(sc, i / e.group * 2)).to_f32()
+                let v: i32 = if e.kind == .Int8 {
+                    raw[i].to_i8().to_i32()
+                } else {
+                    ((raw[i / 2] >> ((i % 2) * 4).to_u8()) & 15).to_i32() - 8
+                }
+                out[i] = v.to_f32() * s
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn floats(raw: [u8], mut out: [f32]) {
+    for i in 0..out.len() {
+        out[i] = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+    }
+}
+
+pub fn Tzf.scalar(t: Tzf, b: [u8], k: str) -> f32 fails { BadModel } {
+    t.vec(b, k, 1)?[0]
+}
+
+/// `name`.weight (n x k) và, nếu `bias`, `name`.bias. Trọng số nguyên theo nhóm 64 giữ nguyên dạng nguyên.
+pub fn Tzf.linear(t: Tzf, b: [u8], name: str, bias: bool, n: u64, k: u64) -> asr.kern.Linear needs { std.tasks.Tasks } fails { BadModel } {
+    let e: view Entry = t.entries[find(t, "$name.weight")?]
+    let count: u64 = 1
+    for d in e.dims { count *= d }
+    if e.dims[0] != n || count != n * k { fail BadModel { why: "sai kích thước tensor $name" } }
+    let bs: Vec<f32> = if bias { t.vec(b, "$name.bias", n)? } else { [] }
+    let w: asr.kern.Weight = if e.kind != .F32 && e.group == asr.kern.GROUP {
+        .Int(asr.kern.Quant.from_file(b[e.off..e.off + e.len], b[e.scale_off..e.scale_off + e.scale_len], n, k, e.kind == .Int4))
+    } else {
+        .F32(asr.kern.Packed.from_rows(t.vec(b, "$name.weight", n * k)?, n, k, k, 0))
+    }
+    asr.kern.Linear { w, b: bs }
+}

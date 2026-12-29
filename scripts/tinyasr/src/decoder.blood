@@ -1,0 +1,256 @@
+/// Bộ giải mã TDT: beam search trên đầu ra encoder, mỗi bước chọn (mảnh chữ, số khung nhảy tới).
+namespace asr.dec
+
+const BEAM: u64 = 4
+const CTX: u64 = 6 // số mảnh chữ gần nhất bộ giải mã nhìn thấy
+const K1: u64 = 3
+const K2: u64 = 4
+const MAX_SYM: u64 = 5 // số mảnh chữ tối đa trên một khung
+const EOU: u32 = 12 // mã hết lượt nói: không phải chữ
+
+pub struct Decoder {
+    dim: u64
+    emb: Vec<f32>
+    conv: Vec<f32> // dim x 4 x 3, nhóm 4 kênh
+    dw_w: Vec<f32> // dim x 4
+    dw_b: Vec<f32>
+    lin_in: asr.kern.Linear
+    lin_out: asr.kern.Linear
+    gate: f32
+    lang: Vec<f32>
+    enc: asr.kern.Linear
+    dec: asr.kern.Linear
+    out: asr.kern.Linear
+    dur: asr.kern.Linear
+    pieces: Vec<str>
+}
+
+pub fn Decoder.load(move z: asr.tzf.Tzf, b: [u8], enc_dim: u64) -> Decoder needs { std.tasks.Tasks } fails { asr.tzf.BadModel } {
+    if z.c("context")? != CTX || z.c("dec_conv2_k")? != K2 { fail asr.tzf.BadModel { why: "bộ giải mã khác cấu hình" } }
+    let vocab: u64 = z.rows("joiner.output_linear.weight")?
+    let d: u64 = z.rows("decoder.conv.weight")?
+    let j: u64 = z.rows("joiner.encoder_proj.weight")?
+    let langs: Vec<f32> = z.vec(b, "lang_dec.weight", z.rows("lang_dec.weight")? * d)?
+    Decoder {
+        dim: d
+        emb: z.vec(b, "decoder.embedding.weight", vocab * d)?
+        conv: z.vec(b, "decoder.conv.weight", d * 4 * K1)?
+        dw_w: z.vec(b, "decoder.conv2_dw.weight", d * K2)?
+        dw_b: z.vec(b, "decoder.conv2_dw.bias", d)?
+        lin_in: z.linear(b, "decoder.conv2_in", true, d, d)?
+        lin_out: z.linear(b, "decoder.conv2_out", false, d, d / 2)?
+        gate: z.scalar(b, "decoder.conv2_gate.g")?
+        lang: langs.slice(0, d)
+        enc: z.linear(b, "joiner.encoder_proj", true, j, enc_dim)?
+        dec: z.linear(b, "joiner.decoder_proj", true, j, d)?
+        out: z.linear(b, "joiner.output_linear", true, vocab, j)?
+        dur: z.linear(b, "joiner.duration_linear", true, z.rows("joiner.duration_linear.weight")?, j)?
+        pieces: z.pieces.clone()
+    }
+}
+
+/// Một giả thuyết: `pending` = mảnh cuối chưa được đưa vào `out`.
+priv struct Hyp {
+    ctx: [u32; 6]
+    out: Vec<f32>
+    logp: f32
+    toks: Vec<u32>
+    pending: bool
+}
+
+@derive(Copy)
+priv struct Cand {
+    score: f32
+    tok: u64
+    dur: u64
+}
+
+/// Hai lớp chập đầu của bộ giải mã cho một ngữ cảnh.
+@overflow(wrap)
+priv fn conv_pre(m: Decoder, ctx: [u32; 6], mut dw: [f32], mut last: [f32]) {
+    let d: u64 = m.dim
+    let h: Vec<f32> = asr.kern.zeros(K2 * d)
+    for t in 0..K2 {
+        for o in 0..d {
+            let g: u64 = o / 4 * 4
+            let a: f32 = 0.0
+            for k in 0..K1 {
+                let e: u64 = ctx[t + k].to_u64() * d + g
+                for i in 0..4 {
+                    a += m.conv[(o * 4 + i) * K1 + k] * m.emb[e + i]
+                }
+            }
+            h[t * d + o] = std.f32.max(a, 0.0)
+        }
+    }
+    for o in 0..d {
+        let a: f32 = m.dw_b[o]
+        for t in 0..K2 { a += m.dw_w[o * K2 + t] * h[t * d + o] }
+        dw[o] = a
+        last[o] = h[(K2 - 1) * d + o]
+    }
+}
+
+/// Đầu ra bộ giải mã (đã chiếu sang không gian ghép) cho nhiều ngữ cảnh một lượt.
+priv fn outputs(m: Decoder, ctxs: Vec<[u32; 6]>) -> Vec<f32> needs { std.tasks.Tasks } {
+    let (d, n) = (m.dim, ctxs.len())
+    let half: u64 = d / 2
+    let (dw, y) = (asr.kern.zeros(n * d), asr.kern.zeros(n * d))
+    for i in 0..n { conv_pre(m, ctxs[i], mut dw[i * d..(i + 1) * d], mut y[i * d..(i + 1) * d]) }
+    let vg: Vec<f32> = m.lin_in.apply(dw, n)
+    let mid: Vec<f32> = asr.kern.zeros(n * half)
+    for i in 0..n {
+        for j in 0..half {
+            let g: f32 = vg[i * d + half + j]
+            mid[i * half + j] = vg[i * d + j] * (g * asr.kern.sigmoid(g))
+        }
+    }
+    let res: Vec<f32> = m.lin_out.apply(mid, n)
+    for i in 0..n * d { y[i] = y[i] + m.gate * res[i] + m.lang[i % d] }
+    m.dec.apply(y, n)
+}
+
+priv fn advance(m: Decoder, mut hyps: Vec<Hyp>) needs { std.tasks.Tasks } {
+    let ctxs: Vec<[u32; 6]> = []
+    for h in hyps {
+        if h.pending {
+            let c: [u32; 6] = h.ctx
+            for i in 0..CTX - 1 { c[i] = c[i + 1] }
+            c[CTX - 1] = h.toks[h.toks.len() - 1]
+            ctxs.push(c)
+        }
+    }
+    if ctxs.len() == 0 { return }
+    let o: Vec<f32> = outputs(m, ctxs)
+    let j: u64 = o.len() / ctxs.len()
+    let at: u64 = 0
+    for h in mut hyps {
+        if h.pending {
+            h.ctx = ctxs[at]
+            h.out = o.slice(at * j, (at + 1) * j)
+            h.pending = false
+            at += 1
+        }
+    }
+}
+
+/// Thêm vào danh sách; hai giả thuyết cùng chữ thì gộp xác suất.
+priv fn put(mut list: Vec<Hyp>, move h: Hyp) {
+    for i in 0..list.len() {
+        if list[i].toks.view_of().eq(h.toks) {
+            let a: f32 = std.f32.max(list[i].logp, h.logp)
+            let b: f32 = std.f32.min(list[i].logp, h.logp)
+            list[i].logp = a + std.f32.ln(1.0 + asr.kern.exp(b - a))
+            return
+        }
+    }
+    list.push(h)
+}
+
+/// Các cặp (mảnh, độ dài) tốt nhất của một giả thuyết; `lt`, `ld`: log-softmax của mảnh và của độ dài.
+priv fn best_pairs(lt: [f32], ld: [f32], base: f32) -> Vec<Cand> {
+    let top: Vec<Cand> = []
+    for i in 0..lt.len() {
+        if top.len() < BEAM || lt[i] > top[top.len() - 1].score {
+            top.insert_top_k(Cand { score: lt[i], tok: i, dur: 0 }, BEAM) { a, b => a.score > b.score }
+        }
+    }
+    let out: Vec<Cand> = []
+    for c in top {
+        for d in 0..ld.len() {
+            if c.tok != 0 || d != 0 {
+                out.insert_top_k(Cand { score: base + c.score + ld[d], tok: c.tok, dur: d }, BEAM) { a, b => a.score > b.score }
+            }
+        }
+    }
+    out
+}
+
+/// Đầu ra encoder (t x enc_dim) -> chữ.
+pub fn Decoder.text(m: Decoder, enc: [f32], t: u64) -> str needs { std.tasks.Tasks } {
+    if t == 0 { return "" }
+    let ep: Vec<f32> = m.enc.apply(enc, t)
+    let j: u64 = m.enc.n()
+    let (vn, dn) = (m.out.n(), m.dur.n())
+    let tmp: Vec<f32> = asr.kern.zeros(vn)
+    let blank: Vec<[u32; 6]> = [[0; 6]]
+    let buckets: Vec<Vec<Hyp>> = []
+    for _ in 0..t { buckets.push([]) }
+    let done: Vec<Hyp> = []
+    buckets[0].push(Hyp { ctx: [0; 6], out: outputs(m, blank), logp: 0.0, toks: [], pending: false })
+    for i in 0..t {
+        let cur: Vec<Hyp> = std.mem.take(mut buckets[i])
+        let round: u64 = 0
+        while round <= MAX_SYM && cur.len() > 0 {
+            cur.sort_by { a, b => if a.logp > b.logp { .Less } else if a.logp < b.logp { .Greater } else { .Equal } }
+            cur.truncate(BEAM)
+            advance(m, mut cur)
+            let nh: u64 = cur.len()
+            let hid: Vec<f32> = asr.kern.zeros(nh * j)
+            for q in 0..nh { joint(mut hid[q * j..(q + 1) * j], ep[i * j..(i + 1) * j], cur[q].out) }
+            let lt: Vec<f32> = m.out.apply(hid, nh)
+            let ld: Vec<f32> = m.dur.apply(hid, nh)
+            let stay: Vec<Hyp> = [] // độ dài 0: ở lại khung này, vòng sau
+            for q in 0..nh {
+                asr.kern.log_softmax(mut lt[q * vn..(q + 1) * vn], mut tmp)
+                asr.kern.log_softmax(mut ld[q * dn..(q + 1) * dn], mut tmp)
+                for c in best_pairs(lt[q * vn..(q + 1) * vn], ld[q * dn..(q + 1) * dn], cur[q].logp) {
+                    let h: Hyp = cur[q].clone()
+                    h.logp = c.score
+                    if c.tok != 0 {
+                        h.toks.push(c.tok.to_u32())
+                        h.pending = true
+                    }
+                    if c.dur == 0 {
+                        put(mut stay, h)
+                    } else if i + c.dur >= t {
+                        put(mut done, h)
+                    } else {
+                        put(mut buckets[i + c.dur], h)
+                    }
+                }
+            }
+            cur = stay
+            round += 1
+        }
+        // quá nhiều mảnh trên một khung: ép sang khung sau
+        advance(m, mut cur)
+        for h in move cur {
+            if i + 1 >= t { put(mut done, h) } else { put(mut buckets[i + 1], h) }
+        }
+    }
+    let best: u64 = 0
+    for i in 1..done.len() {
+        if done[i].logp >= done[best].logp { best = i }
+    }
+    words(m.pieces, done[best].toks)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn joint(mut h: [f32], e: [f32], o: [f32]) requires e.len() >= h.len() && o.len() >= h.len() {
+    for i in 0..h.len() { h[i] = asr.kern.tanh(e[i] + o[i]) }
+}
+
+/// Mảnh -> chữ: "▁" mở một từ mới, mảnh khác dính vào từ trước.
+priv fn words(pieces: Vec<str>, toks: Vec<u32>) -> str {
+    let out: Vec<str> = []
+    for id in toks {
+        if id != EOU {
+            let p: str = pieces[id.to_u64()].clone()
+            if out.len() > 0 && !p.starts_with("▁") {
+                out[out.len() - 1].push(p)
+            } else {
+                out.push(p.replace("▁", ""))
+            }
+        }
+    }
+    let s: str = ""
+    for w in out {
+        if w.len() > 0 {
+            if s.len() > 0 { s.push(" ") }
+            s.push(w)
+        }
+    }
+    s
+}

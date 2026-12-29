@@ -1,0 +1,164 @@
+/// Log-mel 80 dải kiểu Kaldi: cửa sổ povey 25 ms mỗi 10 ms, khử DC, tiền nhấn 0,97, FFT 512, 20–7600 Hz.
+namespace asr.fbank
+
+pub const BINS: u64 = 80
+const LEN: u64 = 400
+const SHIFT: u64 = 160
+const H: u64 = 256
+
+priv struct Mel {
+    first: u64
+    w: Vec<f32>
+}
+
+pub struct Fbank {
+    window: Vec<f32>
+    mel: Vec<Mel>
+    cos: Vec<f32>
+    sin: Vec<f32>
+}
+
+priv fn mel_scale(f: f64) -> f64 { 1127.0 * std.f64.ln(1.0 + f / 700.0) }
+
+pub fn Fbank.new() -> Fbank {
+    let pi: f64 = 3.141592653589793
+    let window: Vec<f32> = []
+    for i in 0..LEN {
+        let h: f64 = 0.5 - 0.5 * std.f64.cos(2.0 * pi * i.to_f64() / 399.0)
+        window.push(if h <= 0.0 { 0.0 } else { std.f64.exp(0.85 * std.f64.ln(h)).to_f32() })
+    }
+    let lo: f64 = mel_scale(20.0)
+    let delta: f64 = (mel_scale(7600.0) - lo) / 81.0
+    let mel: Vec<Mel> = []
+    for b in 0..BINS {
+        let l: f64 = lo + b.to_f64() * delta
+        let c: f64 = lo + (b + 1).to_f64() * delta
+        let r: f64 = lo + (b + 2).to_f64() * delta
+        let first: u64 = 0
+        let w: Vec<f32> = []
+        for i in 0..H {
+            let m: f64 = mel_scale(i.to_f64() * 31.25)
+            if m > l && m < r {
+                if w.len() == 0 { first = i }
+                w.push((if m <= c { (m - l) / (c - l) } else { (r - m) / (r - c) }).to_f32())
+            }
+        }
+        mel.push(Mel { first, w })
+    }
+    let cos: Vec<f32> = []
+    let sin: Vec<f32> = []
+    for k in 0..H {
+        let a: f64 = -2.0 * pi * k.to_f64() / 512.0
+        cos.push(std.f64.cos(a).to_f32())
+        sin.push(std.f64.sin(a).to_f32())
+    }
+    Fbank { window, mel, cos, sin }
+}
+
+pub fn num_frames(n: u64) -> u64 { (n + SHIFT / 2) / SHIFT }
+
+/// Khung `i` của `x` (soi gương ở hai đầu) -> 80 giá trị.
+@overflow(wrap)
+priv fn frame(f: Fbank, x: [f32], i: u64, mut out: [f32]) {
+    let n: i64 = x.len().to_i64()
+    let start: i64 = (i * SHIFT).to_i64() - 120
+    let w: [f32; 400] = [0.0; 400]
+    if start >= 0 && start + 400 <= n {
+        let s: u64 = start.to_u64()
+        let _ = std.slice.copy_from(mut w, x[s..s + LEN])
+    } else {
+        for j in 0..LEN {
+            let s: i64 = start + j.to_i64()
+            while s < 0 || s >= n {
+                s = if s < 0 { -s - 1 } else { 2 * n - 1 - s }
+            }
+            w[j] = x[s.to_u64()]
+        }
+    }
+    let sum: f32 = 0.0
+    for v in w { sum += v }
+    let mean: f32 = sum / 400.0
+    for j in 0..LEN { w[j] = w[j] - mean }
+    let j: u64 = LEN - 1
+    while j > 0 {
+        w[j] = w[j] - 0.97 * w[j - 1]
+        j -= 1
+    }
+    w[0] = w[0] - 0.97 * w[0]
+    // FFT thực 512 điểm qua FFT phức 256 điểm: mẫu chẵn ở phần thực, mẫu lẻ ở phần ảo
+    let re: [f32; 256] = [0.0; 256]
+    let im: [f32; 256] = [0.0; 256]
+    for k in 0..200 {
+        re[k] = w[2 * k] * f.window[2 * k]
+        im[k] = w[2 * k + 1] * f.window[2 * k + 1]
+    }
+    fft(f, mut re, mut im)
+    let pow: [f32; 256] = [0.0; 256]
+    pow[0] = (re[0] + im[0]) * (re[0] + im[0])
+    for k in 1..H / 2 {
+        let nk: u64 = H - k
+        let (er, ei) = (0.5 * (re[k] + re[nk]), 0.5 * (im[k] - im[nk]))
+        let (or, oi) = (0.5 * (im[k] + im[nk]), 0.5 * (re[nk] - re[k]))
+        let (c, s) = (f.cos[k], f.sin[k])
+        let (tr, ti) = (or * c - oi * s, or * s + oi * c)
+        pow[k] = (er + tr) * (er + tr) + (ei + ti) * (ei + ti)
+        pow[nk] = (er - tr) * (er - tr) + (ti - ei) * (ti - ei)
+    }
+    pow[H / 2] = re[H / 2] * re[H / 2] + im[H / 2] * im[H / 2]
+    for b in 0..BINS {
+        let m: view Mel = f.mel[b]
+        let e: f32 = 0.0
+        for q in 0..m.w.len() {
+            e += m.w[q] * pow[m.first + q]
+        }
+        out[b] = std.f32.ln(std.f32.max(e, 0.00000011920929))
+    }
+}
+
+@overflow(wrap)
+priv fn fft(f: Fbank, mut re: [f32], mut im: [f32]) {
+    let j: u64 = 0
+    for i in 1..H {
+        let bit: u64 = H >> 1
+        while j & bit != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j | bit
+        if i < j {
+            let (a, b) = (re[i], im[i])
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = a
+            im[j] = b
+        }
+    }
+    let len: u64 = 2
+    while len <= H {
+        let st: u64 = 512 / len
+        let s: u64 = 0
+        while s < H {
+            for k in 0..len / 2 {
+                let (c, d) = (f.cos[k * st], f.sin[k * st])
+                let (a, b) = (s + k, s + k + len / 2)
+                let (xr, xi) = (re[b] * c - im[b] * d, re[b] * d + im[b] * c)
+                re[b] = re[a] - xr
+                im[b] = im[a] - xi
+                re[a] = re[a] + xr
+                im[a] = im[a] + xi
+            }
+            s += len
+        }
+        len = len * 2
+    }
+}
+
+pub fn Fbank.frames(f: Fbank, x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = asr.kern.zeros(n * BINS)
+    std.tasks.par_for_chunks_mut(mut out, 64 * BINS) { blk, o =>
+        for j in 0..o.len() / BINS {
+            frame(f, x, blk * 64 + j, mut o[j * BINS..(j + 1) * BINS])
+        }
+    }
+    out
+}
